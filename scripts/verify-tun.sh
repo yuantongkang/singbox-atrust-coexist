@@ -61,6 +61,58 @@ else
   bad "transparent TUN probe https://1.1.1.1/cdn-cgi/trace -> HTTP $cf_code"
 fi
 
+section "Tailscale Coexistence"
+ts_if="$(find_tailscale_if || true)"
+ts_json="$(tailscale_status_json || true)"
+if [ -n "$ts_if" ]; then
+  ok "Tailscale interface $ts_if"
+  if [ "$ts_if" != "$TUN" ]; then
+    ok "Tailscale and TUN interfaces are distinct ($ts_if / $TUN)"
+  else
+    bad "Tailscale interface collided with TUN ($ts_if)"
+  fi
+  for ts_target in 100.100.100.100 ${TAILSCALE_PROBE_IPS:-}; do
+    ts_got="$(route_if "$ts_target" || true)"
+    if [ "$ts_got" = "$ts_if" ]; then
+      ok "Tailscale target $ts_target -> $ts_got"
+    else
+      bad "Tailscale target $ts_target -> ${ts_got:-none} (expected $ts_if)"
+    fi
+  done
+  if [ -n "$ts_json" ] && tailscale_exit_active "$ts_json"; then
+    bad "Tailscale exit node is active; it conflicts with a global TUN default route"
+  else
+    ok "Tailscale exit node is not active"
+  fi
+  ts_peer="$(printf '%s' "$ts_json" | /usr/bin/python3 -c 'import json,sys
+try:
+    data=json.load(sys.stdin)
+except Exception:
+    data={}
+for peer in (data.get("Peer") or {}).values():
+    ips=peer.get("TailscaleIPs") or []
+    if peer.get("Online") and ips:
+        print(ips[0]); break' 2>/dev/null || true)"
+  if [ -n "$ts_peer" ]; then
+    ts_got="$(route_if "$ts_peer" || true)"
+    if [ "$ts_got" = "$ts_if" ]; then
+      ok "Tailscale online peer $ts_peer -> $ts_got"
+    else
+      bad "Tailscale online peer $ts_peer -> ${ts_got:-none} (expected $ts_if)"
+    fi
+  fi
+  if [ -n "${TAILSCALE_DNS_NAME:-}" ] && [ -n "${TAILSCALE_DNS_EXPECTED_IP:-}" ]; then
+    ts_dns_ip="$(/usr/bin/dscacheutil -q host -a name "$TAILSCALE_DNS_NAME" 2>/dev/null | /usr/bin/awk '$1=="ip_address:"{print $2; exit}')"
+    if [ "$ts_dns_ip" = "$TAILSCALE_DNS_EXPECTED_IP" ]; then
+      ok "Tailscale MagicDNS $TAILSCALE_DNS_NAME -> $ts_dns_ip"
+    else
+      bad "Tailscale MagicDNS $TAILSCALE_DNS_NAME -> ${ts_dns_ip:-empty} (expected $TAILSCALE_DNS_EXPECTED_IP)"
+    fi
+  fi
+else
+  warn "Tailscale appears offline (no utun with a 100.64.0.0/10 address)"
+fi
+
 section "System DNS Bypass (Required for aTrust PF Split-DNS)"
 dns_ips="$(detect_system_dns_ips || true)"
 if [ -z "$dns_ips" ]; then

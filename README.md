@@ -1,12 +1,13 @@
 # singbox-atrust-coexist
 
-macOS 下 **sing-box TUN（1.14+）** 与 **深信服 aTrust**、**ZeroTier** 共存配置与门禁脚本。
+macOS 下 **sing-box TUN（1.14+）** 与 **深信服 aTrust**、**ZeroTier**、**Tailscale** 共存配置与门禁脚本。
 
-解决开启 sing-box TUN 后常见的 4 类故障：
+解决开启 sing-box TUN 后常见的 5 类故障：
 1. aTrust `utun` 路由被 `strict_route` 或默认路由覆盖，内网失联；
 2. aTrust 依赖 macOS PF 拦截系统 DNS（UDP/53）实现的 split-DNS 被 TUN 劫持失效；
 3. ZeroTier `feth*` 私网 / IPv6 ULA 路由被吞；
 4. 双进程 TUN 级联时，原核心公网出站二次落入 TUN，叠加 UDP 会话堆积导致双进程满核卡顿。
+5. Tailscale 的 `100.64.0.0/10`、MagicDNS 或 exit node 与 TUN 默认路由互抢。
 
 > 本仓库只包含通用配置模板、渲染器、安全启停与验证脚本，**不包含任何个人订阅、代理节点、企业域名或私网信息**。
 
@@ -19,6 +20,7 @@ macOS 下 **sing-box TUN（1.14+）** 与 **深信服 aTrust**、**ZeroTier** �
 ```text
 不读系统代理的应用 ──▶ sing-box TUN (root, utunX, gvisor, dns_mode=disabled)
                            ├── 私网 / 198.18.0.0/15 / 2.0.0.0/16 / 企业域名 ──▶ native (系统路由 → aTrust utun / ZeroTier feth)
+                           ├── 100.64.0.0/10 / fd7a:115c:a1e0::/48 ──▶ native (系统路由 → Tailscale utun)
                            ├── geoip-cn / 系统 DNS / 企业公网段 ──▶ 排除在 TUN 路由外 (直连物理网卡 en0)
                            ├── aTrust / ZeroTier / sing-box 进程 & UDP/53 ──▶ uplink (bind_interface: en0)
                            └── 其余境外公网流量 ──▶ existing-core (127.0.0.1:7890 SOCKS5)
@@ -108,6 +110,7 @@ sudo ./scripts/trial-tun.sh start
 4. 已配置的 `ZEROTIER_PROBE_IPS` 保持在原 `feth*` 接口；
 5. `1.1.1.1` 走 TUN 且 `curl --noproxy '*' https://1.1.1.1/cdn-cgi/trace` 返回 `200`；
 6. 国内直连及可选 `CORP_HTTP_URLS` 保持直连可用。
+7. 若 Tailscale 在线：`100.100.100.100`、在线 peer 与可选 `TAILSCALE_PROBE_IPS` 仍走 Tailscale `utun`，且 exit node 未启用。
 
 **任意一项门禁不通过，脚本自动停止 TUN 并恢复系统路由。**
 
@@ -135,6 +138,27 @@ sudo ./scripts/install-tun.sh uninstall
 
 ---
 
+## Tailscale 共存
+
+Tailscale 在 macOS 上使用独立的 `utun`，默认 tailnet-only 模式与 sing-box TUN 可以同时运行：
+
+- **路由隔离**：TUN 的 `route_exclude_address` 已包含 Tailscale 的 `100.64.0.0/10` 与 IPv6 ULA `fd7a:115c:a1e0::/48`；`100.100.100.100`（MagicDNS）和 `100.x` peer 继续走 Tailscale `utun`。
+- **控制面**：Tailscale 的 control/DERP 公网流量默认**不**加入 `uplink` 进程绕行，允许它继续走 `existing-core`（`127.0.0.1:7890`）。在控制面被墙、需要代理才能登录/保活的环境中，这比强制直连更稳。若你的网络可直连 controlplane，可在 `coexist.env` 的 `EXTRA_PROCESS_NAMES` 加入 `Tailscale tailscaled` 改为直连。
+- **DNS**：启用 Tailscale DNS 时，系统首选服务器可能变为 `100.100.100.100`。aTrust 分流探针跟随当前系统 DNS，而不是固定查询物理网卡的 DNS；启用企业 DNS 校验后，解析结果不符合预期仍会回滚。
+- **exit node 不支持同时开启**：Tailscale exit node 会安装 `0.0.0.0/1` / `128.0.0.0/1` 默认路由，与全局 TUN 争抢。`trial-tun.sh start` 检测到 exit node 会直接拒绝启动；需要 exit node 时先停 TUN，或只在不用 sing-box TUN 的设备上使用。
+- **子网路由**：若 tailnet 广告了非 RFC1918 的 CIDR，把 IPv4 加入 `CORP_PUBLIC_CIDRS`，IPv6 加入 `TAILSCALE_IPV6_EXCLUDES`，避免被 TUN 接管。
+
+可选验证项：
+
+```bash
+# coexist.env
+TAILSCALE_PROBE_IPS="100.x.y.z"          # 任意在线 peer
+TAILSCALE_DNS_NAME="host.tailnet.ts.net"
+TAILSCALE_DNS_EXPECTED_IP="100.x.y.z"
+```
+
+---
+
 ## 已知边界与局限
 
 1. **被污染域名在无代理模式下仍可能超时**：为保护 aTrust 的 PF 分流 DNS，本方案必须保持 `dns_mode: "disabled"`。而 sing-box 1.14 的 `action: sniff` 不再覆盖目标 IP（`sniff_override_destination` 已移除），因此：
@@ -143,6 +167,7 @@ sudo ./scripts/install-tun.sh uninstall
 2. **切换物理网卡需同步修改 `bind_interface`**：同一 Wi-Fi 网卡切换不同 SSID 无需修改；从 `en0` 切到有线/USB 网卡（如 `en7`）时，需同步更新 `coexist.env` 的 `UPLINK_INTERFACE`、核心侧 `bind_interface`，重新渲染并重启 TUN。
 3. **规则集更新**：使用本地 `geoip-cn.srs` 时，更新文件后需重启 TUN 使排除路由生效。
 4. **未覆盖的长期场景**：macOS 睡眠唤醒、aTrust 断线重连后的长时间稳态建议先用 `trial-tun.sh` 实测后再装 LaunchDaemon。
+5. **Tailscale exit node 与全局 TUN 互斥**：两者都要接管默认路由；本方案只支持 tailnet-only。需要 exit node 时请停 TUN，或把 exit node 放在另一台设备/另一个网络命名空间。
 
 ---
 

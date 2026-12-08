@@ -36,6 +36,14 @@ MANDATORY_IPV4_EXCLUDES = [
     "240.0.0.0/4",
 ]
 
+TAILSCALE_IPv4_EXCLUDES = [
+    "100.64.0.0/10",
+]
+
+DEFAULT_TAILSCALE_IPV6_EXCLUDES = [
+    "fd7a:115c:a1e0::/48",
+]
+
 NATIVE_RULE_CIDRS = [
     "10.0.0.0/8",
     "100.64.0.0/10",
@@ -175,6 +183,7 @@ def build_tun_config(
     corp_domains: list[str] | None = None,
     corp_public_cidrs: list[str] | None = None,
     extra_process_names: list[str] | None = None,
+    tailscale_ipv6_excludes: list[str] | None = None,
     geoip_cn_path: str = "",
     udp_timeout: str = "1m",
     udp_nat_max: int = 512,
@@ -187,7 +196,9 @@ def build_tun_config(
     if udp_nat_max <= 0 or udp_nat_max > 4096:
         raise ValueError(f"udp_nat_max must be between 1 and 4096, got {udp_nat_max}")
 
-    excludes = list(MANDATORY_IPV4_EXCLUDES)
+    excludes = list(MANDATORY_IPV4_EXCLUDES) + list(DEFAULT_TAILSCALE_IPV6_EXCLUDES)
+    for raw_cidr in tailscale_ipv6_excludes or []:
+        excludes.append(str(ipaddress.IPv6Network(raw_cidr, strict=False)))
     for raw_cidr in corp_public_cidrs or []:
         excludes.append(_normalize_ipv4_cidr(raw_cidr))
     for raw_dns in system_dns_ips or []:
@@ -408,6 +419,10 @@ def validate_tun_config(cfg: dict[str, Any]) -> None:
     )
     if not has_atrust_bypass:
         raise ValueError("route.rules must bypass aTrust processes to 'uplink'")
+    if not all(cidr in excludes for cidr in TAILSCALE_IPv4_EXCLUDES):
+        raise ValueError("route_exclude_address must include Tailscale CGNAT range")
+    if not all(cidr in excludes for cidr in DEFAULT_TAILSCALE_IPV6_EXCLUDES):
+        raise ValueError("route_exclude_address must include Tailscale ULA range")
 
 
 def _split_words(raw: str | None) -> list[str]:
@@ -478,6 +493,7 @@ def main(argv: list[str] | None = None) -> int:
     corp_domains = _split_words(env.get("CORP_DOMAINS"))
     corp_public_cidrs = _split_words(env.get("CORP_PUBLIC_CIDRS"))
     extra_processes = _split_words(env.get("EXTRA_PROCESS_NAMES"))
+    custom_tailscale_v6 = _split_words(env.get("TAILSCALE_IPV6_EXCLUDES"))
     bin_name = Path(env.get("SINGBOX_BIN") or "sing-box").name
     if bin_name and bin_name != "sing-box":
         extra_processes = _dedupe(extra_processes + [bin_name])
@@ -492,6 +508,7 @@ def main(argv: list[str] | None = None) -> int:
         corp_domains=corp_domains,
         corp_public_cidrs=corp_public_cidrs,
         extra_process_names=extra_processes,
+        tailscale_ipv6_excludes=custom_tailscale_v6,
         geoip_cn_path=geoip_cn_path,
     )
 

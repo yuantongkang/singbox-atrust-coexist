@@ -1,6 +1,6 @@
 # 架构与排坑原理
 
-本文记录 macOS 上 `sing-box` TUN（1.14+）与深信服 `aTrust`、以及 `ZeroTier` 共存时实测遇到的 6 个核心机制与对应解法。
+本文记录 macOS 上 `sing-box` TUN（1.14+）与深信服 `aTrust`、`ZeroTier`、`Tailscale` 共存时实测遇到的核心机制与对应解法。
 
 ## 1. 为什么常规 TUN 配置会把 aTrust 打断
 
@@ -37,6 +37,23 @@
 | `native` | **不绑定** | 跟随 macOS 目的路由表，用于私网、`198.18.0.0/15`、ULA、企业域名（自动落入 aTrust `utun` 或 ZeroTier `feth`） |
 | `uplink` | **绑定 `en0`** | 绕过 TUN 直接出物理网卡，用于 `aTrust*`、`zerotier-one`、`sing-box` 自身进程以及 UDP/53 兜底 |
 | `existing-core` | 指向 `127.0.0.1:7890` | 把未排除的境外公网流量送入现有代理核心做节点分流 |
+
+### 2.3 Tailscale 的隔离方式
+
+Tailscale 在 macOS 上使用独立的 `utun`，并安装：
+
+- `100.64.0.0/10` 路由（tailnet 与 MagicDNS `100.100.100.100`）；
+- IPv6 ULA `fd7a:115c:a1e0::/48`；
+- 可选的 `0.0.0.0/1`、`128.0.0.0/1`（启用 exit node 时）。
+
+本方案把 `100.64.0.0/10` 与 `fd7a:115c:a1e0::/48` 放进 `route_exclude_address`，因此：
+
+- Tailscale 的 `utun` 路由优先于 TUN 的 `0.0.0.0/0` / `2000::/3`，tailnet peer 和 MagicDNS 不会被 TUN 吞掉；
+- Tailscale 的 control/DERP 公网流量默认仍走 `existing-core`，保留“控制面需要代理”的环境下的可用性；
+- exit node 会新增 `0.0.0.0/1` / `128.0.0.0/1`，与 TUN 的默认路由争抢，因此启动脚本在检测到 exit node 时 fail-closed；
+- 如果 tailnet 广告了非 RFC1918 的子网，需要把该 CIDR 显式加入排除列表，否则仍可能被 TUN 接管。
+
+Tailscale 启用 DNS 后，aTrust 可能将 PF 重定向目标更新为当前系统 DNS。启动检查因此查询 `scutil --dns` 报告的首个非接口限定 IPv4 DNS，并同时验证企业 DNS 直查与系统域名解析；MagicDNS 的路由应保持在 Tailscale `utun`，不要求它走物理网卡。
 
 ## 3. 关键坑点：双进程环回与 UDP/CPU 饱和
 

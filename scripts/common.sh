@@ -78,6 +78,13 @@ detect_system_dns_ips() {
   '
 }
 
+first_unscoped_ipv4_dns() {
+  /usr/bin/awk '
+    /^DNS configuration \(for scoped queries\)/ { scoped=1 }
+    !scoped && !found && $1 ~ /^nameserver\[[0-9]+\]$/ && $3 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $3; found=1 }
+  '
+}
+
 detect_atrust_if() {
   local target iface
   for target in ${ATRUST_PROBE_IPS:-} 2.0.0.1 198.18.0.2; do
@@ -88,4 +95,23 @@ detect_atrust_if() {
     fi
   done
   return 1
+}
+
+find_tailscale_if() {
+  /sbin/ifconfig 2>/dev/null | /usr/bin/awk '
+    /^utun[0-9]+:/ { i=$1; sub(":", "", i) }
+    $1=="inet" && $2 ~ /^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\./ { print i; exit }
+  '
+}
+
+tailscale_status_json() {
+  command -v tailscale >/dev/null 2>&1 || return 1
+  tailscale status --json 2>/dev/null
+}
+
+tailscale_exit_active() {
+  local json="${1:-}"
+  [ -n "$json" ] || json="$(tailscale_status_json || true)"
+  [ -n "$json" ] || return 1
+  printf '%s' "$json" | /usr/bin/grep -Eq '"ExitNodeStatus"[[:space:]]*:[[:space:]]*\{|"ExitNodeIP"[[:space:]]*:[[:space:]]*"[^"]+"'
 }

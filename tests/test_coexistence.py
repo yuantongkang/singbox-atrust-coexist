@@ -65,6 +65,8 @@ class TemplateAndValidatorTests(unittest.TestCase):
         self.assertIn("119.29.29.29/32", tun["route_exclude_address"])
         self.assertIn("203.0.113.5/32", tun["route_exclude_address"])
         self.assertIn("198.51.100.0/24", tun["route_exclude_address"])
+        self.assertIn("100.64.0.0/10", tun["route_exclude_address"])
+        self.assertIn("fd7a:115c:a1e0::/48", tun["route_exclude_address"])
         self.assertEqual(tun["route_exclude_address"].count("223.5.5.5/32"), 1)
         self.assertEqual(cfg["route"]["rule_set"][0]["type"], "local")
         self.assertEqual(cfg["route"]["rule_set"][0]["path"], "/tmp/geoip-cn.srs")
@@ -91,6 +93,8 @@ class TemplateAndValidatorTests(unittest.TestCase):
             lambda c: c["inbounds"][0].__setitem__("dns_mode", "hijack"),
             lambda c: c["inbounds"][0]["route_exclude_address"].remove("198.18.0.0/15"),
             lambda c: c["inbounds"][0]["route_exclude_address"].remove("2.0.0.0/16"),
+            lambda c: c["inbounds"][0]["route_exclude_address"].remove("100.64.0.0/10"),
+            lambda c: c["inbounds"][0]["route_exclude_address"].remove("fd7a:115c:a1e0::/48"),
             lambda c: c["route"].__setitem__("auto_detect_interface", True),
             lambda c: c["outbounds"][0].__setitem__("bind_interface", "en0"),
         ):
@@ -151,8 +155,33 @@ resolver #2
             self.assertEqual(json.loads(egress_out.read_text("utf-8")), {"bind_interface": "en0"})
             self.assertTrue(canary_out.is_file())
 
+    def test_tailscale_ipv6_excludes_are_normalized_and_deduped(self):
+        cfg = RENDER.build_tun_config(
+            tailscale_ipv6_excludes=[
+                "fd7a:115c:a1e0:0:1::/64",
+                "fd7a:115c:a1e0:0:1::/64",
+            ]
+        )
+        excludes = cfg["inbounds"][0]["route_exclude_address"]
+        self.assertIn("fd7a:115c:a1e0::/64", excludes)
+        self.assertEqual(excludes.count("fd7a:115c:a1e0::/64"), 1)
+
 
 class RepoHygieneTests(unittest.TestCase):
+    def test_dns_probe_uses_first_unscoped_ipv4_server(self):
+        command = [
+            "/bin/bash", "-c", 'source "$1"; first_unscoped_ipv4_dns',
+            "dns-probe", str(REPO_ROOT / "scripts" / "common.sh"),
+        ]
+        for preferred_dns in ("100.100.100.100", "192.0.2.53", ""):
+            with self.subTest(preferred_dns=preferred_dns):
+                sample = "DNS configuration\n  nameserver[0] : 2001:db8::53\n"
+                if preferred_dns:
+                    sample += f"  nameserver[1] : {preferred_dns}\n"
+                sample += "DNS configuration (for scoped queries)\n  nameserver[0] : 198.51.100.53\n"
+                result = subprocess.run(command, input=sample, capture_output=True, text=True, check=True)
+                self.assertEqual(result.stdout.strip(), preferred_dns)
+
     def test_shell_scripts_pass_bash_syntax_check(self):
         scripts = sorted((REPO_ROOT / "scripts").glob("*.sh"))
         self.assertGreaterEqual(len(scripts), 5)
