@@ -1,0 +1,181 @@
+import importlib.util
+import json
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def load_render_module():
+    spec = importlib.util.spec_from_file_location(
+        "render_config", REPO_ROOT / "scripts" / "render-config.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+RENDER = load_render_module()
+
+
+class TemplateAndValidatorTests(unittest.TestCase):
+    def test_example_configs_are_valid_json_and_meet_invariants(self):
+        tun_cfg = json.loads((REPO_ROOT / "configs" / "tun.example.json").read_text("utf-8"))
+        RENDER.validate_tun_config(tun_cfg)
+
+        egress = json.loads((REPO_ROOT / "configs" / "core-egress.example.json").read_text("utf-8"))
+        self.assertEqual(RENDER.validate_egress_interface(egress["bind_interface"]), "en0")
+
+        canary = json.loads((REPO_ROOT / "configs" / "canary.example.json").read_text("utf-8"))
+        self.assertEqual(len(canary["inbounds"]), 1)
+        self.assertEqual(canary["inbounds"][0]["dns_mode"], "disabled")
+        self.assertEqual(len(canary["inbounds"][0]["route_address"]), 1)
+        self.assertTrue(canary["inbounds"][0]["route_address"][0].endswith("/32"))
+
+        core = json.loads((REPO_ROOT / "configs" / "core-snippet.example.json").read_text("utf-8"))
+        self.assertFalse(core["route"]["auto_detect_interface"])
+        core_outs = {o["tag"]: o for o in core["outbounds"]}
+        self.assertEqual(core_outs["direct"].get("bind_interface"), "en0")
+        self.assertEqual(core_outs["proxy"].get("bind_interface"), "en0")
+        self.assertNotIn("bind_interface", core_outs["direct-native"])
+
+        single = json.loads((REPO_ROOT / "configs" / "single-process.example.json").read_text("utf-8"))
+        self.assertEqual({i["type"] for i in single["inbounds"]}, {"mixed", "tun"})
+        tun_in = next(i for i in single["inbounds"] if i["type"] == "tun")
+        self.assertEqual(tun_in["dns_mode"], "disabled")
+        self.assertFalse(tun_in["strict_route"])
+        self.assertFalse(single["route"]["auto_detect_interface"])
+
+    def test_build_tun_config_modes_and_normalization(self):
+        cfg = RENDER.build_tun_config(
+            uplink_interface="en7",
+            core_port=17890,
+            system_dns_ips=["223.5.5.5", "119.29.29.29", "223.5.5.5"],
+            corp_domains=["corp.example.com"],
+            corp_public_cidrs=["203.0.113.5", "198.51.100.0/24"],
+            extra_process_names=["sing-box-v1.14.8"],
+            geoip_cn_path="/tmp/geoip-cn.srs",
+        )
+        tun = cfg["inbounds"][0]
+        self.assertIn("223.5.5.5/32", tun["route_exclude_address"])
+        self.assertIn("119.29.29.29/32", tun["route_exclude_address"])
+        self.assertIn("203.0.113.5/32", tun["route_exclude_address"])
+        self.assertIn("198.51.100.0/24", tun["route_exclude_address"])
+        self.assertEqual(tun["route_exclude_address"].count("223.5.5.5/32"), 1)
+        self.assertEqual(cfg["route"]["rule_set"][0]["type"], "local")
+        self.assertEqual(cfg["route"]["rule_set"][0]["path"], "/tmp/geoip-cn.srs")
+        uplink = next(o for o in cfg["outbounds"] if o["tag"] == "uplink")
+        self.assertEqual(uplink["bind_interface"], "en7")
+        core = next(o for o in cfg["outbounds"] if o["tag"] == "existing-core")
+        self.assertEqual(core["server_port"], 17890)
+
+        cfg_none = RENDER.build_tun_config(geoip_cn_path="none")
+        self.assertNotIn("route_exclude_address_set", cfg_none["inbounds"][0])
+        self.assertNotIn("rule_set", cfg_none["route"])
+
+    def test_rejects_unsafe_interfaces_and_broken_invariants(self):
+        for bad_if in ("utun9", "feth0", "lo0", "", "en0;rm"):
+            with self.assertRaises(ValueError):
+                RENDER.validate_egress_interface(bad_if)
+
+        with self.assertRaises(ValueError):
+            RENDER.build_canary_config(canary_ip="10.0.0.1")
+
+        base = RENDER.build_tun_config()
+        for mutator in (
+            lambda c: c["inbounds"][0].__setitem__("strict_route", True),
+            lambda c: c["inbounds"][0].__setitem__("dns_mode", "hijack"),
+            lambda c: c["inbounds"][0]["route_exclude_address"].remove("198.18.0.0/15"),
+            lambda c: c["inbounds"][0]["route_exclude_address"].remove("2.0.0.0/16"),
+            lambda c: c["route"].__setitem__("auto_detect_interface", True),
+            lambda c: c["outbounds"][0].__setitem__("bind_interface", "en0"),
+        ):
+            broken = json.loads(json.dumps(base))
+            mutator(broken)
+            with self.assertRaises(ValueError):
+                RENDER.validate_tun_config(broken)
+
+    def test_parse_scutil_dns_extracts_unique_public_ipv4(self):
+        sample = """
+resolver #1
+  nameserver[0] : 223.5.5.5
+  nameserver[1] : 119.29.29.29
+  nameserver[2] : 10.0.0.1
+  nameserver[3] : 127.0.0.1
+  nameserver[4] : 2400:3200::1
+resolver #2
+  nameserver[0] : 223.5.5.5
+"""
+        self.assertEqual(RENDER.parse_scutil_dns(sample), ["223.5.5.5", "119.29.29.29"])
+
+    def test_cli_renders_and_checks_end_to_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env_file = tmp_path / "coexist.env"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        'UPLINK_INTERFACE="en0"',
+                        'CORE_PORT="7890"',
+                        'SYSTEM_DNS_IPS="223.5.5.5 119.29.29.29"',
+                        'CORP_DOMAINS="corp.example.com"',
+                        'CORP_PUBLIC_CIDRS="203.0.113.0/24"',
+                        'GEOIP_CN_PATH=""',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            tun_out = tmp_path / "tun.json"
+            canary_out = tmp_path / "canary.json"
+            egress_out = tmp_path / "core-egress.json"
+
+            rc = RENDER.main(
+                [
+                    "--env-file",
+                    str(env_file),
+                    "--output",
+                    str(tun_out),
+                    "--canary-output",
+                    str(canary_out),
+                    "--core-egress-output",
+                    str(egress_out),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(RENDER.main(["--check-only", str(tun_out)]), 0)
+            self.assertEqual(json.loads(egress_out.read_text("utf-8")), {"bind_interface": "en0"})
+            self.assertTrue(canary_out.is_file())
+
+
+class RepoHygieneTests(unittest.TestCase):
+    def test_shell_scripts_pass_bash_syntax_check(self):
+        scripts = sorted((REPO_ROOT / "scripts").glob("*.sh"))
+        self.assertGreaterEqual(len(scripts), 5)
+        for script in scripts:
+            res = subprocess.run(
+                ["/bin/bash", "-n", str(script)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, f"{script.name}: {res.stderr}")
+
+    def test_no_hardcoded_macos_user_home_paths(self):
+        pattern = re.compile(r"/Users/[A-Za-z0-9._-]+/")
+        for path in REPO_ROOT.rglob("*"):
+            if not path.is_file() or ".git" in path.parts or "__pycache__" in path.parts:
+                continue
+            text = path.read_text("utf-8", errors="ignore")
+            self.assertIsNone(
+                pattern.search(text),
+                f"hardcoded /Users/<name>/ path found in {path.relative_to(REPO_ROOT)}",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

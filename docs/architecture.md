@@ -1,0 +1,83 @@
+# 架构与排坑原理
+
+本文记录 macOS 上 `sing-box` TUN（1.14+）与深信服 `aTrust`、以及 `ZeroTier` 共存时实测遇到的 6 个核心机制与对应解法。
+
+## 1. 为什么常规 TUN 配置会把 aTrust 打断
+
+深信服 `aTrust` 在 macOS 上同时使用两套机制：
+
+1. **动态 `utun` 路由**：连接后动态分配 `utunN`（接口号不固定），挂上 `2.0.x.y --> 2.0.0.1` 链路地址、`198.18.0.0/15` 虚拟地址段（SPA / 隧道映射）以及企业内网 `/32` 路由。
+2. **PF 透明分流 DNS**：aTrust 不一定把企业 DNS 写进 `scutil --dns`，而是通过 `/etc/pf.anchors/com.sangfor.atrust*` 对发往当前系统 DNS（如 `119.29.29.29` / `223.5.5.5`）的 `UDP/53` 流量做 `route-to utunN` 透明拦截。
+
+常规 TUN 配置常见 3 个破坏点：
+
+- 开启 `strict_route: true` 或替换默认路由 → 覆盖 aTrust 的 `utun` 路由，或把发往系统 DNS 的 UDP/53 吸进 TUN，导致 PF 分流规则失效。
+- 开启 `dns_mode: "hijack"` / `fake-ip` → 修改系统 DNS 或直接劫持 53 端口，绕过 aTrust 的企业内网解析。
+- 全局打开 `route.auto_detect_interface: true`（或把 `direct` 绑定死到 `en0`）→ 本该走 `utunN` 的内网连接和内网 DNS 查询被强行钉到物理网卡 `en0`，直接超时。
+
+## 2. 本方案的隔离边界
+
+### 2.1 路由层（`inbounds[0]`）
+
+- `auto_route: true` + `strict_route: false`：通过排除列表把公网地址空间拆成更细的路由前缀写入 TUN，**不改动系统 `default` 路由和 `PrimaryInterface`**。
+- `dns_mode: "disabled"`：不改写 macOS 系统 DNS，不做 DNS 劫持，不使用 fake-ip。
+- `route_exclude_address` 必须排除：
+  - RFC1918 / CGNAT / Link-Local / Loopback / Multicast
+  - `198.18.0.0/15`（aTrust 虚拟段）与 `2.0.0.0/16`（aTrust `utun` 控制链路段，避免硬编码单次连接的 `2.0.x.y/32`）
+  - **当前 macOS 系统 DNS 服务器 IP `/32`**（例如 `223.5.5.5/32`、`119.29.29.29/32`），保证 UDP/53 先按物理路由出发再被 aTrust PF anchor 拦截
+  - 企业公网出口段（如办公系统门户所在公网 CIDR）
+- `route_exclude_address_set: ["geoip-cn"]`：国内公网 IPv4/IPv6 直接排除在 TUN 路由表之外，按系统路由直连，省去回环与用户态协议栈开销。
+- IPv6 仅接管公网 `2000::/3`，保留 ZeroTier / aTrust 使用的 `fc00::/7`（ULA）与 `fe80::/10`。
+- `stack: "gvisor"`：实测 macOS 下 `mixed` 协议栈在特定场景会出现 IPv4 连接卡在进程匹配并超时，`gvisor` 稳定通过。
+
+### 2.2 出站层（`native` vs `uplink` vs `existing-core`）
+
+| 出站 tag | 是否绑定物理网卡 | 用途 |
+|---|---|---|
+| `native` | **不绑定** | 跟随 macOS 目的路由表，用于私网、`198.18.0.0/15`、ULA、企业域名（自动落入 aTrust `utun` 或 ZeroTier `feth`） |
+| `uplink` | **绑定 `en0`** | 绕过 TUN 直接出物理网卡，用于 `aTrust*`、`zerotier-one`、`sing-box` 自身进程以及 UDP/53 兜底 |
+| `existing-core` | 指向 `127.0.0.1:7890` | 把未排除的境外公网流量送入现有代理核心做节点分流 |
+
+## 3. 关键坑点：双进程环回与 UDP/CPU 饱和
+
+采用「TUN 前端 → `127.0.0.1:7890` 原代理核心」双进程架构时，若原代理核心未绑定物理出口网卡，会出现严重的二次穿越问题：
+
+1. 应用发起公网连接 → 进入 TUN（gVisor）→ 经 `127.0.0.1:7890` 交给核心。
+2. 核心向代理节点或公网直连地址发起连接 → 因未绑定物理网卡，系统路由又把该连接送回 TUN。
+3. 叠加无回包 UDP 会话（如部分系统服务 IPv6 UDP）与 sing-box 默认 5 分钟 UDP 超时后，核心与 TUN 的 UDP 会话数可膨胀到数千条，双进程 CPU 接近满核，首字节延迟升至 10 秒以上。
+
+**根治手段（两项必须同时到位）**：
+
+1. **核心侧拆分出口**（见 [configs/core-egress.example.json](../configs/core-egress.example.json) 与 [configs/core-snippet.example.json](../configs/core-snippet.example.json)）：
+   - 所有**公网代理节点**和**公网 `direct`** 显式设置 `"bind_interface": "en0"`（与当前物理网卡一致）。
+   - 保留一个**不绑定网卡**的 `direct-native`，把企业域名、aTrust/ZeroTier 进程、`198.18.0.0/15` 以及 `resolve` 后的 `ip_is_private: true` 路由到 `direct-native`。
+   - 保持 `"auto_detect_interface": false`。
+2. **TUN 侧加 UDP 保护**：
+   - 设置 `"udp_timeout": "1m"` 与 `"udp_nat_max": 512`（达到上限淘汰最久未用会话，防止内存/CPU 雪崩）。
+
+## 4. 双进程 vs 单进程怎么选
+
+| 维度 | 双进程（本仓库默认脚本） | 单进程（见 `configs/single-process.example.json`） |
+|---|---|---|
+| 权限面 | 仅极简 TUN 前端跑 `root`；订阅核心、Clash API、脚本留在普通用户态 | 整个核心必须以 `root` 运行（`LaunchDaemon`） |
+| 订阅更新兼容性 | `update` / `SIGHUP` 改主配置不影响 TUN，停 TUN 不断 7890 | 需要把 `SIGHUP`、日志与 `cache.db` 权限适配到 `root` |
+| 转发跳数与内存 | 多 1 跳 `127.0.0.1:7890`，额外 ~50 MiB RSS | 零本机回环，少一份内存 |
+| 共存规则要求 | 相同（核心仍需 `bind_interface: en0` + `direct-native`） | 相同（仍需 `bind_interface: en0` + `direct-native`） |
+
+## 5. sing-box 1.14 的 `sniff` 与 DNS 污染边界
+
+为保护 aTrust 的 PF 分流 DNS，本方案采用 `dns_mode: "disabled"`，系统应用默认使用操作系统配置的 DNS。
+
+在 sing-box 1.12+（含 1.14）中，`sniff_override_destination` 已被移除，`{"action": "sniff"}` **只填充 `metadata.Domain` 供规则匹配，不会改写连接的目标 IP**。因此：
+
+- **走 `127.0.0.1:7890` 系统代理的应用**（浏览器、读取 `HTTP_PROXY` / `ALL_PROXY` 的 CLI）：域名交给核心的 DoH 解析，访问被污染域名完全正常。
+- **不读系统代理的应用（纯 TUN 透明代理）**：
+  - 访问未被污染的境外域名和境外直连 IP（如 `1.1.1.1`、GitHub 等）可透明穿透。
+  - 访问被本地明文 DNS 污染返回假 IP 的域名（如部分 Google / OpenAI 域名）时，由于内核已把目标 IP 解析成假 IP，且 TUN 不会重写目标地址，纯无代理连接仍可能超时——这类应用仍建议走 `7890` 代理，或单独引入兼顾 aTrust 分流的本地 DNS 转发层。
+
+## 6. 实测验证环境参考
+
+- 平台：macOS (Apple Silicon `darwin/arm64`)
+- sing-box：`v1.14.4` / `v1.14.8`（编译带 `with_gvisor`）
+- VPN：Sangfor aTrust（`utun` + PF anchor UDP/53 split-DNS）+ ZeroTier（`feth*`）
+- 典型稳态资源占用：TUN 前端 ~48–52 MiB RSS / <1% CPU，核心 UDP fd 保持个位数。

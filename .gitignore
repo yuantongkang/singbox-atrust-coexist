@@ -1,0 +1,20 @@
+# Local environment & generated runtime configs (never commit personal settings)
+coexist.env
+configs/tun.json
+configs/canary.json
+configs/core-egress.json
+configs/core.json
+
+# Local rule-sets, binaries, logs, caches
+rulesets/
+bin/
+*.srs
+*.log
+*.pid
+*.db
+*.bak*
+
+# Python / macOS
+__pycache__/
+*.py[cod]
+.DS_Store

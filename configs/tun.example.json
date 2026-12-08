@@ -1,0 +1,132 @@
+{
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
+  "inbounds": [
+    {
+      "type": "tun",
+      "tag": "tun-in",
+      "address": [
+        "172.31.255.1/30",
+        "fd42:7362:7475::1/126"
+      ],
+      "mtu": 1500,
+      "auto_route": true,
+      "strict_route": false,
+      "dns_mode": "disabled",
+      "stack": "gvisor",
+      "route_address": [
+        "0.0.0.0/0",
+        "2000::/3"
+      ],
+      "route_exclude_address_set": [
+        "geoip-cn"
+      ],
+      "route_exclude_address": [
+        "0.0.0.0/8",
+        "2.0.0.0/16",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "198.18.0.0/15",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+        "203.0.113.0/24",
+        "223.5.5.5/32",
+        "119.29.29.29/32"
+      ],
+      "udp_timeout": "1m",
+      "udp_nat_max": 512
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "native"
+    },
+    {
+      "type": "direct",
+      "tag": "uplink",
+      "bind_interface": "en0"
+    },
+    {
+      "type": "socks",
+      "tag": "existing-core",
+      "server": "127.0.0.1",
+      "server_port": 7890,
+      "version": "5"
+    }
+  ],
+  "route": {
+    "auto_detect_interface": false,
+    "rule_set": [
+      {
+        "type": "remote",
+        "tag": "geoip-cn",
+        "format": "binary",
+        "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
+        "download_detour": "existing-core"
+      }
+    ],
+    "rules": [
+      {
+        "ip_cidr": [
+          "10.0.0.0/8",
+          "100.64.0.0/10",
+          "127.0.0.0/8",
+          "169.254.0.0/16",
+          "172.16.0.0/12",
+          "192.168.0.0/16",
+          "198.18.0.0/15",
+          "fc00::/7",
+          "fe80::/10"
+        ],
+        "outbound": "native"
+      },
+      {
+        "process_name": [
+          "sing-box",
+          "zerotier-one",
+          "MacEthernetTapAgent",
+          "aTrust",
+          "aTrustAgent",
+          "aTrustXtunnel",
+          "aTrustHelper"
+        ],
+        "outbound": "uplink"
+      },
+      {
+        "process_path_regex": [
+          ".*/aTrust.*",
+          ".*/ZeroTier/.*"
+        ],
+        "outbound": "uplink"
+      },
+      {
+        "port": [
+          53
+        ],
+        "outbound": "uplink"
+      },
+      {
+        "action": "sniff",
+        "timeout": "300ms"
+      },
+      {
+        "domain_suffix": [
+          "corp.example.com",
+          "corp.example.cn",
+          "local",
+          "lan",
+          "home.arpa"
+        ],
+        "outbound": "native"
+      }
+    ],
+    "final": "existing-core"
+  }
+}

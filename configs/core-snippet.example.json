@@ -1,0 +1,102 @@
+{
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
+  "dns": {
+    "servers": [
+      {
+        "type": "local",
+        "tag": "system"
+      },
+      {
+        "type": "https",
+        "tag": "doh-public",
+        "server": "1.1.1.1",
+        "server_port": 443,
+        "path": "/dns-query",
+        "detour": "proxy"
+      }
+    ],
+    "rules": [
+      {
+        "domain_suffix": [
+          "corp.example.com",
+          "corp.example.cn",
+          "local",
+          "lan",
+          "home.arpa"
+        ],
+        "server": "system"
+      }
+    ],
+    "final": "doh-public"
+  },
+  "inbounds": [
+    {
+      "type": "mixed",
+      "tag": "mixed-in",
+      "listen": "127.0.0.1",
+      "listen_port": 7890
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "direct",
+      "bind_interface": "en0"
+    },
+    {
+      "type": "direct",
+      "tag": "direct-native"
+    },
+    {
+      "type": "socks",
+      "tag": "proxy",
+      "server": "proxy.example.com",
+      "server_port": 1080,
+      "bind_interface": "en0",
+      "domain_resolver": {
+        "server": "system"
+      }
+    }
+  ],
+  "route": {
+    "auto_detect_interface": false,
+    "default_domain_resolver": "system",
+    "rules": [
+      {
+        "process_path_regex": [
+          ".*/aTrust.*",
+          ".*/ZeroTier/.*"
+        ],
+        "outbound": "direct-native"
+      },
+      {
+        "ip_cidr": [
+          "198.18.0.0/15",
+          "2.0.0.0/16"
+        ],
+        "outbound": "direct-native"
+      },
+      {
+        "domain_suffix": [
+          "corp.example.com",
+          "corp.example.cn",
+          "local",
+          "lan",
+          "home.arpa"
+        ],
+        "outbound": "direct-native"
+      },
+      {
+        "action": "resolve"
+      },
+      {
+        "ip_is_private": true,
+        "outbound": "direct-native"
+      }
+    ],
+    "final": "proxy"
+  }
+}

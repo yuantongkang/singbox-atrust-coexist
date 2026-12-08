@@ -1,0 +1,45 @@
+{
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
+  "inbounds": [
+    {
+      "type": "tun",
+      "tag": "canary-tun",
+      "address": [
+        "172.31.255.1/30"
+      ],
+      "mtu": 1500,
+      "stack": "gvisor",
+      "auto_route": true,
+      "strict_route": false,
+      "dns_mode": "disabled",
+      "route_address": [
+        "142.251.154.120/32"
+      ]
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "socks",
+      "tag": "existing-core",
+      "server": "127.0.0.1",
+      "server_port": 7890,
+      "version": "5"
+    }
+  ],
+  "route": {
+    "auto_detect_interface": false,
+    "rules": [
+      {
+        "network": "tcp",
+        "port": 443,
+        "outbound": "existing-core"
+      },
+      {
+        "action": "reject"
+      }
+    ]
+  }
+}
