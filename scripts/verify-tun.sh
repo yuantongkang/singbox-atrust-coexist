@@ -8,9 +8,15 @@ set -u
 source "$(cd -- "$(dirname -- "$0")" && pwd -P)/common.sh"
 load_coexist_env
 
+BIN="$(resolve_repo_path "${SINGBOX_BIN:-/opt/homebrew/bin/sing-box}")"
+CONF="$(resolve_repo_path "${TUN_CONFIG:-./configs/tun.json}")"
 LABEL="${LAUNCHD_LABEL:-com.singbox.tun}"
 TUN_IP="${TUN_IPV4:-172.31.255.1/30}"
 TUN_IP="${TUN_IP%%/*}"
+if [ -f "$CONF" ]; then
+  config_tun_ip="$(config_tun_ipv4 "$CONF" || true)"
+  [ -n "$config_tun_ip" ] && TUN_IP="$config_tun_ip"
+fi
 TRIAL_PID_FILE="/var/run/singbox-tun-trial/singbox-tun.pid"
 TRIAL_LOG_FILE="/var/run/singbox-tun-trial/singbox-tun.log"
 DAEMON_LOG_FILE="/Library/Application Support/sing-box-tun/sing-box.log"
@@ -21,12 +27,34 @@ ok()      { printf '  [OK]   %s\n' "$*"; }
 warn()    { printf '  [WARN] %s\n' "$*"; }
 bad()     { printf '  [FAIL] %s\n' "$*"; fail=$((fail + 1)); }
 
+section "Config Invariants"
+if [ -f "$CONF" ]; then
+  if /usr/bin/python3 "$SCRIPTS_DIR/render-config.py" --check-only "$CONF" >/dev/null 2>&1; then
+    ok "$CONF passes coexistence invariant validation"
+  else
+    bad "$CONF failed coexistence invariant validation"
+  fi
+  uplink_if="$(config_uplink_interface "$CONF" || true)"
+  if [ -n "$uplink_if" ] && interface_exists "$uplink_if"; then
+    ok "configured uplink interface exists: $uplink_if"
+  else
+    bad "configured uplink interface is unavailable: ${uplink_if:-unknown}"
+  fi
+else
+  warn "rendered TUN config not found: $CONF"
+fi
+
 section "Process & TUN Interface"
 if launchctl print "system/$LABEL" 2>/dev/null | grep -q 'state = running'; then
   pid="$(launchctl print "system/$LABEL" 2>/dev/null | awk '/pid =/{print $3; exit}')"
   ok "LaunchDaemon $LABEL running (pid $pid)"
 elif [ -f "$TRIAL_PID_FILE" ] && kill -0 "$(cat "$TRIAL_PID_FILE" 2>/dev/null)" 2>/dev/null; then
-  ok "trial TUN running (pid $(cat "$TRIAL_PID_FILE"))"
+  trial_pid="$(cat "$TRIAL_PID_FILE" 2>/dev/null)"
+  if pid_matches_tun "$trial_pid" "$BIN" "$CONF"; then
+    ok "trial TUN running (pid $trial_pid)"
+  else
+    bad "trial PID file points to an unrelated process (pid $trial_pid)"
+  fi
 else
   warn "neither LaunchDaemon $LABEL nor trial PID file active"
 fi
@@ -45,6 +73,11 @@ if [[ "$def_if" =~ ^en[0-9]+$ ]]; then
   ok "default route remains on physical NIC: $def_if (PrimaryInterface=${pri_if:-unknown})"
 else
   bad "default route is ${def_if:-none} (expected physical en*)"
+fi
+if [ -n "$def_if" ] && [ "$pri_if" = "$def_if" ]; then
+  ok "PrimaryInterface matches default route ($pri_if)"
+else
+  bad "PrimaryInterface ${pri_if:-unknown} does not match default route ${def_if:-none}"
 fi
 
 pub_if="$(route_if 1.1.1.1 || true)"
@@ -79,10 +112,17 @@ if [ -n "$ts_if" ]; then
       bad "Tailscale target $ts_target -> ${ts_got:-none} (expected $ts_if)"
     fi
   done
-  if [ -n "$ts_json" ] && tailscale_exit_active "$ts_json"; then
-    bad "Tailscale exit node is active; it conflicts with a global TUN default route"
+  if [ -n "$ts_json" ]; then
+    ts_exit_state="$(tailscale_exit_state "$ts_json")"
+    if [ "$ts_exit_state" = "inactive" ]; then
+      ok "Tailscale exit node is not active"
+    elif [ "$ts_exit_state" = "active" ]; then
+      bad "Tailscale exit node is active; it conflicts with a global TUN default route"
+    else
+      bad "cannot determine Tailscale exit-node state from 'tailscale status --json'"
+    fi
   else
-    ok "Tailscale exit node is not active"
+    bad "Tailscale interface is present but status verification failed"
   fi
   ts_peer="$(printf '%s' "$ts_json" | /usr/bin/python3 -c 'import json,sys
 try:
@@ -120,10 +160,14 @@ if [ -z "$dns_ips" ]; then
 else
   for ns in $dns_ips; do
     ns_if="$(route_if "$ns" || true)"
-    if [ -n "$ns_if" ] && [ "$ns_if" != "$TUN" ]; then
-      ok "system DNS $ns -> $ns_if"
+    expected_ns_if="$def_if"
+    if [ "$ns" = "100.100.100.100" ] && [ -n "$ts_if" ]; then
+      expected_ns_if="$ts_if"
+    fi
+    if [ -n "$ns_if" ] && [ "$ns_if" = "$expected_ns_if" ] && [ "$ns_if" != "$TUN" ]; then
+      ok "system DNS $ns -> $ns_if (expected $expected_ns_if)"
     else
-      bad "system DNS $ns -> ${ns_if:-none} (must NOT route to $TUN)"
+      bad "system DNS $ns -> ${ns_if:-none} (expected $expected_ns_if; must NOT route to ${TUN:-TUN})"
     fi
   done
 fi
@@ -131,7 +175,7 @@ fi
 section "aTrust Isolation"
 atrust_if="$(detect_atrust_if || true)"
 if [[ "$atrust_if" =~ ^utun[0-9]+$ ]]; then
-  if [ "$atrust_if" != "$TUN" ]; then
+  if [ "$atrust_if" != "$TUN" ] && { [ -z "$ts_if" ] || [ "$atrust_if" != "$ts_if" ]; }; then
     ok "aTrust detected on $atrust_if (distinct from $TUN)"
   else
     bad "aTrust interface collided with TUN ($TUN)"
@@ -145,12 +189,19 @@ if [[ "$atrust_if" =~ ^utun[0-9]+$ ]]; then
     fi
   done
   if [ -n "${ATRUST_DNS_SERVER:-}" ] && [ -n "${ATRUST_DNS_DOMAIN:-}" ] && [ -n "${ATRUST_DNS_EXPECTED_IP:-}" ]; then
-    got_direct="$(/usr/bin/dig +short +time=2 +tries=1 "@$ATRUST_DNS_SERVER" "$ATRUST_DNS_DOMAIN" A | head -n 1 || true)"
+    first_sys_dns="$(/usr/sbin/scutil --dns | first_unscoped_ipv4_dns || true)"
+    got_direct="$(/usr/bin/dig +noall +answer +time=2 +tries=1 "@$ATRUST_DNS_SERVER" "$ATRUST_DNS_DOMAIN" A | first_a_record || true)"
+    got_pf=""
+    if [ -n "$first_sys_dns" ]; then
+      got_pf="$(/usr/bin/dig +noall +answer +time=2 +tries=1 "@$first_sys_dns" "$ATRUST_DNS_DOMAIN" A | first_a_record || true)"
+    fi
     got_sys="$(/usr/bin/dscacheutil -q host -a name "$ATRUST_DNS_DOMAIN" 2>/dev/null | /usr/bin/awk '$1=="ip_address:"{print $2; exit}' || true)"
-    if [ "$got_direct" = "$ATRUST_DNS_EXPECTED_IP" ] && [ "$got_sys" = "$ATRUST_DNS_EXPECTED_IP" ]; then
+    if [ "$got_direct" = "$ATRUST_DNS_EXPECTED_IP" ] &&
+       [ "$got_pf" = "$ATRUST_DNS_EXPECTED_IP" ] &&
+       [ "$got_sys" = "$ATRUST_DNS_EXPECTED_IP" ]; then
       ok "aTrust split-DNS $ATRUST_DNS_DOMAIN -> $got_sys"
     else
-      bad "aTrust split-DNS $ATRUST_DNS_DOMAIN direct=${got_direct:-empty} system=${got_sys:-empty} (expected $ATRUST_DNS_EXPECTED_IP)"
+      bad "aTrust split-DNS $ATRUST_DNS_DOMAIN direct=${got_direct:-empty} pf=${got_pf:-empty} system=${got_sys:-empty} (expected $ATRUST_DNS_EXPECTED_IP)"
     fi
   fi
 else
@@ -172,20 +223,26 @@ if [ -n "${ZEROTIER_PROBE_IPS:-}" ] || command -v zerotier-cli >/dev/null 2>&1; 
   section "ZeroTier Coexistence"
   for zt_ip in ${ZEROTIER_PROBE_IPS:-}; do
     zt_if="$(route_if "$zt_ip" || true)"
-    if [ -n "$zt_if" ] && [ "$zt_if" != "$TUN" ]; then
-      ok "ZeroTier target $zt_ip -> $zt_if"
+    if [[ "$zt_if" =~ ^feth[0-9]+$ ]] && [ "$zt_if" != "$TUN" ]; then
+      ok "ZeroTier target $zt_ip -> $zt_if (feth)"
     else
-      bad "ZeroTier target $zt_ip -> ${zt_if:-none} (must bypass $TUN)"
+      bad "ZeroTier target $zt_ip -> ${zt_if:-none} (expected feth*, not ${TUN:-TUN})"
     fi
   done
   if command -v zerotier-cli >/dev/null 2>&1; then
-    zt_states="$(zerotier-cli listnetworks 2>/dev/null | /usr/bin/awk 'NR>1{print $6}')"
+    zt_json="$(zerotier_networks_json || true)"
+    zt_states=""
+    if [ -n "$zt_json" ]; then
+      zt_states="$(printf '%s' "$zt_json" | parse_zerotier_states || true)"
+    fi
     if [ -n "$zt_states" ] && ! printf '%s\n' "$zt_states" | grep -qv '^OK$'; then
       ok "ZeroTier networks online ($(printf '%s\n' "$zt_states" | wc -l | tr -d ' ') OK)"
     elif [ -n "$zt_states" ]; then
       bad "ZeroTier network state degraded: $(printf '%s' "$zt_states" | tr '\n' ' ')"
-    else
+    elif [ -n "$zt_json" ]; then
       warn "zerotier-cli returned no joined networks"
+    else
+      warn "could not query ZeroTier network state via zerotier-cli -j"
     fi
   fi
 fi

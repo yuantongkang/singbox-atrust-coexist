@@ -13,14 +13,20 @@ load_coexist_env
 
 BIN="$(resolve_repo_path "${SINGBOX_BIN:-/opt/homebrew/bin/sing-box}")"
 CONF="$(resolve_repo_path "${TUN_CONFIG:-./configs/tun.json}")"
-CORE_HOST="${CORE_HOST:-127.0.0.1}"
-CORE_PORT="${CORE_PORT:-7890}"
 TUN_IP="${TUN_IPV4:-172.31.255.1/30}"
 TUN_IP="${TUN_IP%%/*}"
+if [ -f "$CONF" ]; then
+  config_tun_ip="$(config_tun_ipv4 "$CONF" || true)"
+  [ -n "$config_tun_ip" ] && TUN_IP="$config_tun_ip"
+fi
 STATE_DIR="/var/run/singbox-tun-trial"
+LOCK_DIR="$STATE_DIR/operation.lock"
 PID_FILE="$STATE_DIR/singbox-tun.pid"
 LOG_FILE="$STATE_DIR/singbox-tun.log"
 RUN_USER="${SUDO_USER:-$(/usr/bin/stat -f '%Su' "$REPO_ROOT")}"
+TUN_PID=""
+LOCK_ACQUIRED=0
+STARTUP_COMPLETE=0
 
 run_as_user() {
   if [ "$(id -u)" -eq 0 ] && [ -n "$RUN_USER" ] && [ "$RUN_USER" != "root" ]; then
@@ -30,35 +36,113 @@ run_as_user() {
   fi
 }
 
+acquire_lock() {
+  if [ "$LOCK_ACQUIRED" -eq 1 ]; then
+    return 0
+  fi
+  /usr/bin/install -d -m 755 -o root -g wheel "$STATE_DIR"
+  if ! /bin/mkdir "$LOCK_DIR" 2>/dev/null; then
+    local owner=""
+    owner="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then
+      echo "[FAIL] another trial-tun operation is running (pid=$owner)." >&2
+      exit 1
+    fi
+    rm -f "$LOCK_DIR/pid"
+    rmdir "$LOCK_DIR" 2>/dev/null || {
+      echo "[FAIL] could not clear stale lock: $LOCK_DIR" >&2
+      exit 1
+    }
+    /bin/mkdir "$LOCK_DIR" 2>/dev/null || {
+      echo "[FAIL] another trial-tun operation acquired the lock first." >&2
+      exit 1
+    }
+  fi
+  printf '%s\n' "$$" > "$LOCK_DIR/pid"
+  chmod 644 "$LOCK_DIR/pid"
+  LOCK_ACQUIRED=1
+}
+
+release_lock() {
+  if [ "$LOCK_ACQUIRED" -eq 1 ]; then
+    rm -f "$LOCK_DIR/pid"
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+    LOCK_ACQUIRED=0
+  fi
+}
+
 stop_proc() {
-  local pid=""
+  local pid="" actual=""
   if [ -f "$PID_FILE" ]; then
     pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [ -n "$pid" ] && ! pid_matches_tun "$pid" "$BIN" "$CONF"; then
+      echo "[WARN] ignoring stale PID file (pid=$pid)." >&2
+      pid=""
+    fi
   fi
   if [ -z "$pid" ]; then
-    pid="$(/usr/bin/pgrep -f "$BIN run -c $CONF" | head -n 1 || true)"
+    pid="$(find_tun_pid "$BIN" "$CONF" || true)"
   fi
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    actual="$pid"
     kill -TERM "$pid" 2>/dev/null || true
     for _ in $(seq 1 30); do
       kill -0 "$pid" 2>/dev/null || break
       sleep 0.2
     done
     if kill -0 "$pid" 2>/dev/null; then
+      echo "[WARN] sing-box did not exit after SIGTERM; sending SIGKILL (routes may need manual inspection)." >&2
       kill -KILL "$pid" 2>/dev/null || true
       sleep 0.3
     fi
   fi
   rm -f "$PID_FILE"
+  if [ -n "$actual" ] && [ "$TUN_PID" = "$actual" ]; then
+    TUN_PID=""
+  fi
+}
+
+cleanup_on_exit() {
+  local rc=$?
+  trap - EXIT INT TERM HUP
+  if [ "$STARTUP_COMPLETE" -ne 1 ] && [ -n "$TUN_PID" ] && kill -0 "$TUN_PID" 2>/dev/null; then
+    echo "[ROLLBACK] startup aborted before all gates passed; stopping TUN." >&2
+    stop_proc
+  fi
+  release_lock
+  exit "$rc"
 }
 
 cmd_start() {
   [ "$(id -u)" -eq 0 ] || { echo "[FAIL] root required: sudo $0 start" >&2; exit 1; }
+  acquire_lock
   [ -x "$BIN" ] || { echo "[FAIL] sing-box binary not executable: $BIN" >&2; exit 1; }
   [ -f "$CONF" ] || { echo "[FAIL] TUN config not found: $CONF (run scripts/render-config.py first)" >&2; exit 1; }
+  if ! /usr/bin/python3 "$SCRIPTS_DIR/render-config.py" --check-only "$CONF" >/dev/null; then
+    echo "[FAIL] TUN config failed coexistence invariant check: $CONF" >&2
+    exit 1
+  fi
   "$BIN" check -c "$CONF"
 
-  local existing_tun
+  local uplink_if core_addr CORE_HOST CORE_PORT existing_tun
+  uplink_if="$(config_uplink_interface "$CONF")" || {
+    echo "[FAIL] cannot read uplink interface from $CONF" >&2
+    exit 1
+  }
+  interface_exists "$uplink_if" || {
+    echo "[FAIL] configured uplink interface does not exist: $uplink_if" >&2
+    exit 1
+  }
+  core_addr="$(config_core_endpoint "$CONF")" || {
+    echo "[FAIL] cannot read existing-core endpoint from $CONF" >&2
+    exit 1
+  }
+  read -r CORE_HOST CORE_PORT <<< "$core_addr"
+  if ! core_listening "$CORE_HOST" "$CORE_PORT"; then
+    echo "[FAIL] upstream core ${CORE_HOST}:${CORE_PORT} is not listening; TUN not started." >&2
+    exit 1
+  fi
+
   existing_tun="$(find_tun_if "$TUN_IP" || true)"
   if [ -n "$existing_tun" ]; then
     echo "[FAIL] TUN interface ($existing_tun) already holds $TUN_IP; stop it first." >&2
@@ -67,18 +151,14 @@ cmd_start() {
   if [ -f "$PID_FILE" ]; then
     local old_pid
     old_pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-    if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+    if [ -n "$old_pid" ] && pid_matches_tun "$old_pid" "$BIN" "$CONF" && kill -0 "$old_pid" 2>/dev/null; then
       echo "[FAIL] trial TUN already running (pid=$old_pid)." >&2
       exit 1
     fi
     rm -f "$PID_FILE"
   fi
-  if ! /usr/bin/nc -z -G 2 "$CORE_HOST" "$CORE_PORT" >/dev/null 2>&1; then
-    echo "[FAIL] upstream core ${CORE_HOST}:${CORE_PORT} is not listening; TUN not started." >&2
-    exit 1
-  fi
 
-  local default_if atrust_if dns_ips tailscale_if ts_json ts_bin
+  local default_if atrust_if dns_ips tailscale_if ts_json ts_bin ts_exit_state
   default_if="$(route_if default || true)"
   [[ "$default_if" =~ ^en[0-9]+$ ]] || {
     echo "[FAIL] default route is not on a physical en* interface (${default_if:-none}); TUN not started." >&2
@@ -87,14 +167,27 @@ cmd_start() {
   atrust_if="$(detect_atrust_if || true)"
   dns_ips="$(detect_system_dns_ips || true)"
   tailscale_if="$(find_tailscale_if || true)"
-  ts_bin="$(command -v tailscale || true)"
+  ts_bin="$(find_tailscale_bin || true)"
+  if [ -n "$tailscale_if" ] && [ -z "$ts_bin" ]; then
+    echo "[FAIL] Tailscale interface is present but the tailscale CLI was not found; cannot verify exit-node state." >&2
+    exit 1
+  fi
   ts_json=""
   if [ -n "$ts_bin" ]; then
     ts_json="$(run_as_user "$ts_bin" status --json 2>/dev/null || true)"
   fi
-  if [ -n "$ts_json" ] && tailscale_exit_active "$ts_json"; then
-    echo "[FAIL] Tailscale exit node is active; an exit node and a global sing-box TUN cannot share the default route." >&2
-    echo "[HINT] Turn off the exit node in Tailscale first. Tailnet-only access does not need an exit node." >&2
+  if [ -n "$ts_json" ]; then
+    ts_exit_state="$(tailscale_exit_state "$ts_json")"
+    if [ "$ts_exit_state" = "active" ]; then
+      echo "[FAIL] Tailscale exit node is active; an exit node and a global sing-box TUN cannot share the default route." >&2
+      echo "[HINT] Turn off the exit node in Tailscale first. Tailnet-only access does not need an exit node." >&2
+      exit 1
+    elif [ "$ts_exit_state" != "inactive" ]; then
+      echo "[FAIL] cannot determine Tailscale exit-node state from 'tailscale status --json'." >&2
+      exit 1
+    fi
+  elif [ -n "$tailscale_if" ]; then
+    echo "[FAIL] Tailscale is running but status verification failed; refusing to start TUN." >&2
     exit 1
   fi
 
@@ -129,6 +222,7 @@ with open(log_path, "ab", buffering=0) as log:
 print(p.pid)
 PY
 )"
+  TUN_PID="$tun_pid"
   printf '%s\n' "$tun_pid" > "$PID_FILE"
   chmod 644 "$PID_FILE"
 
@@ -136,6 +230,7 @@ PY
     local reason="$1"
     echo "[ROLLBACK] coexistence gate failed: $reason" >&2
     stop_proc
+    TUN_PID=""
     sleep 0.5
     echo "[ROLLBACK] TUN stopped; 1.1.1.1 -> $(route_if 1.1.1.1 || echo none), 198.18.0.2 -> $(route_if 198.18.0.2 || echo none)" >&2
     if [ -s "$LOG_FILE" ]; then
@@ -178,11 +273,11 @@ PY
       local first_sys_dns dns_direct dns_pf dns_sys
       first_sys_dns="$(/usr/sbin/scutil --dns | first_unscoped_ipv4_dns || true)"
       [ -n "$first_sys_dns" ] || rollback_and_fail "无法找到系统 IPv4 DNS，不能验证 aTrust 分流"
-      dns_direct="$(run_as_user /usr/bin/dig +short +time=2 +tries=1 "@$ATRUST_DNS_SERVER" "$ATRUST_DNS_DOMAIN" A | head -n 1 || true)"
+      dns_direct="$(run_as_user /usr/bin/dig +noall +answer +time=2 +tries=1 "@$ATRUST_DNS_SERVER" "$ATRUST_DNS_DOMAIN" A | first_a_record || true)"
       dns_sys="$(run_as_user /usr/bin/dscacheutil -q host -a name "$ATRUST_DNS_DOMAIN" | /usr/bin/awk '$1=="ip_address:"{print $2; exit}' || true)"
       [ "$dns_direct" = "$ATRUST_DNS_EXPECTED_IP" ] || rollback_and_fail "aTrust DNS @$ATRUST_DNS_SERVER returned ${dns_direct:-empty} (expected $ATRUST_DNS_EXPECTED_IP)"
       [ "$dns_sys" = "$ATRUST_DNS_EXPECTED_IP" ] || rollback_and_fail "system resolver for $ATRUST_DNS_DOMAIN returned ${dns_sys:-empty} (expected $ATRUST_DNS_EXPECTED_IP)"
-      dns_pf="$(run_as_user /usr/bin/dig +noall +answer +time=2 +tries=1 "@$first_sys_dns" "$ATRUST_DNS_DOMAIN" A | /usr/bin/awk '$4=="A" && !found { print $5; found=1 }' || true)"
+      dns_pf="$(run_as_user /usr/bin/dig +noall +answer +time=2 +tries=1 "@$first_sys_dns" "$ATRUST_DNS_DOMAIN" A | first_a_record || true)"
       [ "$dns_pf" = "$ATRUST_DNS_EXPECTED_IP" ] || rollback_and_fail "aTrust DNS 探针 @$first_sys_dns 返回 ${dns_pf:-空}（期望 ${ATRUST_DNS_EXPECTED_IP}）"
       dns_summary="${dns_direct}/${dns_pf}"
     fi
@@ -248,6 +343,7 @@ for peer in (data.get("Peer") or {}).values():
     [[ "$code" == 2* || "$code" == 3* ]] || rollback_and_fail "corporate URL $url returned HTTP $code"
   done
 
+  STARTUP_COMPLETE=1
   printf '[OK] sing-box TUN trial started (pid=%s, iface=%s)\n' "$tun_pid" "$tun_if"
   printf '[ROUTES] default=%s primary=%s 1.1.1.1=%s aTrust=%s dns_if=%s zerotier=%d\n' \
     "$cur_def" "$cur_pri" "$pub_if" "${atrust_if:-offline}" "$default_if" "${#zt_targets[@]}"
@@ -259,6 +355,7 @@ for peer in (data.get("Peer") or {}).values():
 
 cmd_stop() {
   [ "$(id -u)" -eq 0 ] || { echo "[FAIL] root required: sudo $0 stop" >&2; exit 1; }
+  acquire_lock
   stop_proc
   sleep 0.5
   local left_tun
@@ -276,8 +373,10 @@ cmd_stop() {
 cmd_status() {
   local pid="" alive="no" tun_if
   [ -f "$PID_FILE" ] && pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-  if [ -n "$pid" ] && ps -p "$pid" >/dev/null 2>&1; then
+  if [ -n "$pid" ] && pid_matches_tun "$pid" "$BIN" "$CONF" && kill -0 "$pid" 2>/dev/null; then
     alive="yes"
+  elif [ -n "$pid" ]; then
+    alive="stale"
   fi
   tun_if="$(find_tun_if "$TUN_IP" || true)"
   printf 'pid=%s alive=%s tun_if=%s tailscale=%s default=%s primary=%s 1.1.1.1=%s aTrust=%s\n' \
@@ -296,18 +395,35 @@ cmd_status() {
 
 cmd_restart() {
   [ "$(id -u)" -eq 0 ] || { echo "[FAIL] root required: sudo $0 restart" >&2; exit 1; }
-  local ts_bin ts_json
-  ts_bin="$(command -v tailscale || true)"
+  acquire_lock
+  local tailscale_if ts_bin ts_json ts_exit_state
+  tailscale_if="$(find_tailscale_if || true)"
+  ts_bin="$(find_tailscale_bin || true)"
+  if [ -n "$tailscale_if" ] && [ -z "$ts_bin" ]; then
+    echo "[FAIL] Tailscale interface is present but CLI was not found; existing TUN was not stopped." >&2
+    exit 1
+  fi
   if [ -n "$ts_bin" ]; then
     ts_json="$(run_as_user "$ts_bin" status --json 2>/dev/null || true)"
-    if [ -n "$ts_json" ] && tailscale_exit_active "$ts_json"; then
-      echo "[FAIL] Tailscale exit node is active; existing TUN was not stopped." >&2
+    if [ -n "$ts_json" ]; then
+      ts_exit_state="$(tailscale_exit_state "$ts_json")"
+      if [ "$ts_exit_state" != "inactive" ]; then
+        echo "[FAIL] Tailscale exit-node state is '${ts_exit_state}'; existing TUN was not stopped." >&2
+        exit 1
+      fi
+    elif [ -n "$tailscale_if" ]; then
+      echo "[FAIL] Tailscale status verification failed; existing TUN was not stopped." >&2
       exit 1
     fi
   fi
   cmd_stop
   cmd_start
 }
+
+trap cleanup_on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 case "${1:-status}" in
   start) cmd_start ;;

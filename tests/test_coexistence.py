@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -166,8 +167,155 @@ resolver #2
         self.assertIn("fd7a:115c:a1e0::/64", excludes)
         self.assertEqual(excludes.count("fd7a:115c:a1e0::/64"), 1)
 
+    def test_env_paths_are_resolved_against_repo_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            geoip = tmp_path / "geoip-cn.srs"
+            geoip.write_bytes(b"fixture")
+            tun_out = tmp_path / "tun.json"
+            canary_out = tmp_path / "canary.json"
+            geoip_rel = os.path.relpath(geoip, REPO_ROOT)
+            env_file = tmp_path / "coexist.env"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        f'TUN_CONFIG="{tun_out}" # rendered TUN file',
+                        f"CANARY_CONFIG='{canary_out}'",
+                        f'GEOIP_CN_PATH="{geoip_rel}"',
+                        'UPLINK_INTERFACE="en7" # active NIC',
+                        'SYSTEM_DNS_IPS="223.5.5.5 119.29.29.29"',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            self.assertEqual(RENDER.main(["--env-file", str(env_file)]), 0)
+            self.assertTrue(tun_out.is_file())
+            self.assertTrue(canary_out.is_file())
+            tun_cfg = json.loads(tun_out.read_text("utf-8"))
+            self.assertEqual(
+                tun_cfg["route"]["rule_set"][0]["path"],
+                str(geoip.resolve()),
+            )
+            uplink = next(o for o in tun_cfg["outbounds"] if o["tag"] == "uplink")
+            self.assertEqual(uplink["bind_interface"], "en7")
+
+    def test_cli_rejects_missing_local_geoip_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env_file = tmp_path / "coexist.env"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        f'TUN_CONFIG="{tmp_path / "tun.json"}"',
+                        'GEOIP_CN_PATH="missing-geoip-cn.srs"',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "GEOIP_CN_PATH"):
+                RENDER.main(["--env-file", str(env_file)])
+
+    def test_validator_rejects_broken_route_references_and_cidrs(self):
+        base = RENDER.build_tun_config()
+        mutations = (
+            lambda c: c["inbounds"][0]["route_address"].remove("0.0.0.0/0"),
+            lambda c: c["inbounds"][0]["route_exclude_address"].append("not-a-cidr"),
+            lambda c: c["inbounds"][0].__setitem__("route_exclude_address_set", ["missing"]),
+            lambda c: c["route"]["rules"][0].__setitem__("outbound", "missing"),
+            lambda c: c["route"].__setitem__("final", "missing"),
+            lambda c: c["route"]["rule_set"][0].__delitem__("url"),
+            lambda c: next(o for o in c["outbounds"] if o["tag"] == "existing-core").__setitem__(
+                "server_port", 0
+            ),
+        )
+        for mutator in mutations:
+            broken = json.loads(json.dumps(base))
+            mutator(broken)
+            with self.assertRaises(ValueError):
+                RENDER.validate_tun_config(broken)
+
 
 class RepoHygieneTests(unittest.TestCase):
+    def run_common_bash(self, script, *args, input_text=None, extra_env=None):
+        env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ["/bin/bash", "-c", script, "common-test", str(REPO_ROOT / "scripts" / "common.sh"), *args],
+            input=input_text,
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env,
+        )
+
+    def test_env_parser_handles_inline_comments_and_env_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "coexist.env"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        'COEXIST_TEST_QUOTED="hello # world" # trailing comment',
+                        "COEXIST_TEST_UNQUOTED=value # trailing comment",
+                        "COEXIST_TEST_OVERRIDE=from-file",
+                        'COEXIST_TEST_EMPTY=""',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            result = self.run_common_bash(
+                'source "$1"; COEXIST_ENV="$2" load_coexist_env; '
+                'printf "%s|%s|%s|%s\\n" "$COEXIST_TEST_QUOTED" "$COEXIST_TEST_UNQUOTED" '
+                '"$COEXIST_TEST_OVERRIDE" "${COEXIST_TEST_EMPTY:-}"',
+                str(env_file),
+                extra_env={"COEXIST_TEST_OVERRIDE": "from-env"},
+            )
+            self.assertEqual(result.stdout.strip(), "hello # world|value|from-env|")
+
+    def test_tailscale_exit_state_uses_json_values(self):
+        cases = {
+            '{"ExitNodeStatus": null}': "inactive",
+            '{"ExitNodeStatus": {}}': "inactive",
+            '{"ExitNodeStatus": {"Online": true}}': "active",
+            '{"ExitNodeIP": "100.64.0.1"}': "active",
+            "not-json": "unknown",
+        }
+        for payload, expected in cases.items():
+            with self.subTest(payload=payload):
+                result = self.run_common_bash(
+                    'source "$1"; payload="$(</dev/stdin)"; tailscale_exit_state "$payload"',
+                    input_text=payload,
+                )
+                self.assertEqual(result.stdout.strip(), expected)
+
+    def test_zerotier_json_and_dig_parsers(self):
+        result = self.run_common_bash(
+            'source "$1"; parse_zerotier_states',
+            input_text='[{"status":"OK"},{"status":"ACCESS_DENIED"}]',
+        )
+        self.assertEqual(result.stdout.strip().splitlines(), ["OK", "ACCESS_DENIED"])
+
+        dig_output = (
+            "corp.example.com. 60 IN CNAME edge.example.com.\n"
+            "edge.example.com. 60 IN A 203.0.113.10\n"
+        )
+        result = self.run_common_bash(
+            'source "$1"; first_a_record',
+            input_text=dig_output,
+        )
+        self.assertEqual(result.stdout.strip(), "203.0.113.10")
+
+    def test_config_helpers_read_rendered_endpoint_and_uplink(self):
+        result = self.run_common_bash(
+            'source "$1"; config_core_endpoint "$2"; config_uplink_interface "$2"; config_tun_ipv4 "$2"',
+            str(REPO_ROOT / "configs" / "tun.example.json"),
+        )
+        self.assertEqual(result.stdout.strip().splitlines(), ["127.0.0.1 7890", "en0", "172.31.255.1"])
+
     def test_dns_probe_uses_first_unscoped_ipv4_server(self):
         command = [
             "/bin/bash", "-c", 'source "$1"; first_unscoped_ipv4_dns',

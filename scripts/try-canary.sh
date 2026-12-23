@@ -16,26 +16,44 @@ fail() { printf '[FAIL] %s\n' "$*" >&2; exit 1; }
 [[ $EUID != 0 && $# == 1 && $1 == https://* ]] || fail "Run as normal user: bash $0 https://your-intranet-endpoint"
 
 BIN="$(resolve_repo_path "${SINGBOX_BIN:-/opt/homebrew/bin/sing-box}")"
-CANARY_CONF="$(resolve_repo_path "${CANARY_CONFIG:-./configs/canary.json}")"
-[ -f "$CANARY_CONF" ] || CANARY_CONF="$REPO_ROOT/configs/canary.example.json"
+if [ -n "${CANARY_CONFIG:-}" ]; then
+  CANARY_CONF="$(resolve_repo_path "$CANARY_CONFIG")"
+else
+  CANARY_CONF="$REPO_ROOT/configs/canary.json"
+  [ -f "$CANARY_CONF" ] || CANARY_CONF="$REPO_ROOT/configs/canary.example.json"
+fi
 HOST="${CANARY_HOST:-www.gstatic.com}"
-CORE_HOST="${CORE_HOST:-127.0.0.1}"
-CORE_PORT="${CORE_PORT:-7890}"
 TUN_IP="${TUN_IPV4:-172.31.255.1/30}"
 TUN_IP="${TUN_IP%%/*}"
+if [ -f "$CANARY_CONF" ]; then
+  config_tun_ip="$(config_tun_ipv4 "$CANARY_CONF" || true)"
+  [ -n "$config_tun_ip" ] && TUN_IP="$config_tun_ip"
+fi
 
 command -v jq >/dev/null 2>&1 || fail "jq is required"
 [ -x "$BIN" ] || fail "sing-box binary not executable: $BIN"
+[ -f "$CANARY_CONF" ] || fail "canary config not found: $CANARY_CONF"
 
-ip=$(jq -er --arg tun_cidr "${TUN_IPV4:-172.31.255.1/30}" '
+core_addr="$(config_core_endpoint "$CANARY_CONF")" || fail "cannot read existing-core endpoint from $CANARY_CONF"
+read -r CORE_HOST CORE_PORT <<< "$core_addr"
+
+ip=$(jq -er '
   .inbounds | select(length == 1) | .[0] |
   select(.type == "tun" and .auto_route == true and .dns_mode == "disabled"
-    and .address == [$tun_cidr] and (.route_address_set // []) == []) |
+    and (.address | type == "array" and length == 1)
+    and (.address[0] | test("^[0-9]+(\\.[0-9]+){3}/[0-9]+$"))
+    and (.route_address_set // []) == []) |
   .route_address | select(length == 1) | .[0] |
   select(test("^[0-9]+(\\.[0-9]+){3}/32$")) | split("/")[0]
 ' "$CANARY_CONF") || fail "config is not a single-IPv4 /32 canary; aborting."
 
 "$BIN" check -c "$CANARY_CONF"
+existing_tun="$(find_tun_if "$TUN_IP" || true)"
+[ -z "$existing_tun" ] || fail "TUN interface $existing_tun already holds $TUN_IP; stop it before canary."
+uplink_if="$(config_uplink_interface "$CANARY_CONF" || true)"
+if [ -n "$uplink_if" ]; then
+  interface_exists "$uplink_if" || fail "configured uplink interface does not exist: $uplink_if"
+fi
 
 company_probe() {
   local reply code peer iface

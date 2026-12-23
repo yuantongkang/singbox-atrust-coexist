@@ -105,10 +105,21 @@ def load_env_file(path: Path) -> dict[str, str]:
             raise ValueError(f"{path}:{lineno}: invalid key name {key!r}")
         val = val.strip()
         if val:
-            tokens = shlex.split(val, comments=True)
+            try:
+                tokens = shlex.split(val, comments=True)
+            except ValueError as exc:
+                raise ValueError(f"{path}:{lineno}: invalid value: {exc}") from exc
             val = " ".join(tokens)
         values[key] = val
     return values
+
+
+def resolve_env_path(raw: str, base_dir: Path) -> Path:
+    """Resolve paths from coexist.env relative to the repository root."""
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = base_dir / path
+    return path.resolve()
 
 
 def parse_scutil_dns(output: str) -> list[str]:
@@ -120,7 +131,14 @@ def parse_scutil_dns(output: str) -> list[str]:
             addr = ipaddress.IPv4Address(ip_str)
         except ValueError:
             continue
-        if not (addr.is_private or addr.is_loopback or addr.is_link_local):
+        if not (
+            addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_unspecified
+            or addr.is_reserved
+        ):
             found.append(ip_str)
     return _dedupe(found)
 
@@ -387,7 +405,25 @@ def validate_tun_config(cfg: dict[str, Any]) -> None:
     if not tun.get("udp_timeout"):
         raise ValueError("tun.udp_timeout must be set")
 
-    excludes = set(tun.get("route_exclude_address", []))
+    route_addresses = tun.get("route_address")
+    if not isinstance(route_addresses, list) or "0.0.0.0/0" not in route_addresses:
+        raise ValueError("tun.route_address must include 0.0.0.0/0")
+    for cidr in route_addresses:
+        try:
+            ipaddress.ip_network(cidr, strict=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid tun.route_address entry: {cidr!r}") from exc
+
+    exclude_list = tun.get("route_exclude_address", [])
+    if not isinstance(exclude_list, list):
+        raise ValueError("tun.route_exclude_address must be a list")
+    for cidr in exclude_list:
+        try:
+            ipaddress.ip_network(cidr, strict=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid tun.route_exclude_address entry: {cidr!r}") from exc
+
+    excludes = set(exclude_list)
     missing = [cidr for cidr in MANDATORY_IPV4_EXCLUDES if cidr not in excludes]
     if missing:
         raise ValueError(f"missing mandatory route_exclude_address entries: {missing}")
@@ -400,12 +436,58 @@ def validate_tun_config(cfg: dict[str, Any]) -> None:
     validate_egress_interface(str(outbounds["uplink"].get("bind_interface", "")))
     if "existing-core" not in outbounds or outbounds["existing-core"].get("type") != "socks":
         raise ValueError("outbound 'existing-core' must be a socks outbound")
+    core = outbounds["existing-core"]
+    try:
+        ipaddress.ip_address(str(core.get("server", "")))
+    except ValueError as exc:
+        raise ValueError("outbound 'existing-core' must use an IP address server") from exc
+    try:
+        _validate_port(int(core.get("server_port", 0)))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("outbound 'existing-core' must use a valid server_port") from exc
 
     route = cfg.get("route", {})
     if route.get("auto_detect_interface") is not False:
         raise ValueError("route.auto_detect_interface must be false")
 
+    rule_sets = route.get("rule_set", [])
+    if not isinstance(rule_sets, list):
+        raise ValueError("route.rule_set must be a list")
+    rule_set_tags: set[str] = set()
+    for rule_set in rule_sets:
+        if not isinstance(rule_set, dict) or not rule_set.get("tag"):
+            raise ValueError("every route.rule_set entry must have a tag")
+        tag = str(rule_set["tag"])
+        if tag in rule_set_tags:
+            raise ValueError(f"duplicate route.rule_set tag: {tag}")
+        rule_set_tags.add(tag)
+        if rule_set.get("type") == "local" and not rule_set.get("path"):
+            raise ValueError(f"local rule_set {tag!r} must have a path")
+        if rule_set.get("type") == "remote" and not rule_set.get("url"):
+            raise ValueError(f"remote rule_set {tag!r} must have a url")
+
+    exclude_sets = tun.get("route_exclude_address_set", [])
+    if not isinstance(exclude_sets, list):
+        raise ValueError("tun.route_exclude_address_set must be a list")
+    missing_sets = [tag for tag in exclude_sets if tag not in rule_set_tags]
+    if missing_sets:
+        raise ValueError(
+            f"tun.route_exclude_address_set references undefined rule_set tags: {missing_sets}"
+        )
+
     rules = route.get("rules", [])
+    if not isinstance(rules, list):
+        raise ValueError("route.rules must be a list")
+    for rule in rules:
+        if not isinstance(rule, dict):
+            raise ValueError("each route.rules entry must be an object")
+        outbound = rule.get("outbound")
+        if outbound is not None and outbound not in outbounds:
+            raise ValueError(f"route rule references unknown outbound: {outbound!r}")
+    final = route.get("final")
+    if final is not None and final not in outbounds:
+        raise ValueError(f"route.final references unknown outbound: {final!r}")
+
     has_port53_uplink = any(
         r.get("outbound") == "uplink" and 53 in (r.get("port") or [])
         for r in rules
@@ -443,13 +525,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--output",
-        default=str(repo_root / "configs" / "tun.json"),
-        help="Output path for rendered TUN config JSON",
+        default=None,
+        help="Output path for rendered TUN config JSON (defaults to TUN_CONFIG or configs/tun.json)",
     )
     parser.add_argument(
         "--canary-output",
-        default="",
-        help="Optional output path for single-/32 canary config JSON",
+        default=None,
+        help="Output path for single-/32 canary config JSON (defaults to CANARY_CONFIG when set)",
     )
     parser.add_argument(
         "--core-egress-output",
@@ -473,20 +555,29 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.check_only:
-        data = json.loads(Path(args.check_only).read_text(encoding="utf-8"))
+        data = json.loads(Path(args.check_only).expanduser().read_text(encoding="utf-8"))
         validate_tun_config(data)
         print(f"[OK] coexistence invariants verified: {args.check_only}")
         return 0
 
-    env = load_env_file(Path(args.env_file))
+    env = load_env_file(Path(args.env_file).expanduser())
     uplink = args.uplink_interface or env.get("UPLINK_INTERFACE") or "en0"
     core_host = args.core_host or env.get("CORE_HOST") or "127.0.0.1"
     core_port = args.core_port if args.core_port is not None else int(env.get("CORE_PORT") or 7890)
     tun_ipv4 = env.get("TUN_IPV4") or "172.31.255.1/30"
     tun_ipv6 = env.get("TUN_IPV6") or "fd42:7362:7475::1/126"
-    geoip_cn_path = (
-        args.geoip_cn_path if args.geoip_cn_path is not None else env.get("GEOIP_CN_PATH", "")
-    )
+    if args.geoip_cn_path is not None:
+        geoip_cn_path = args.geoip_cn_path.strip()
+        geoip_base = Path.cwd()
+    else:
+        geoip_cn_path = env.get("GEOIP_CN_PATH", "").strip()
+        geoip_base = repo_root
+    if geoip_cn_path and geoip_cn_path.lower() != "none":
+        resolved_geoip = resolve_env_path(geoip_cn_path, geoip_base)
+        if not resolved_geoip.is_file():
+            raise ValueError(f"GEOIP_CN_PATH does not point to a readable file: {resolved_geoip}")
+        geoip_cn_path = str(resolved_geoip)
+
     system_dns = _split_words(env.get("SYSTEM_DNS_IPS"))
     if args.auto_detect_dns or not system_dns:
         system_dns = _dedupe(system_dns + detect_system_dns())
@@ -512,25 +603,33 @@ def main(argv: list[str] | None = None) -> int:
         geoip_cn_path=geoip_cn_path,
     )
 
-    out_path = Path(args.output)
+    if args.output is not None:
+        out_path = Path(args.output).expanduser()
+    elif env.get("TUN_CONFIG", "").strip():
+        out_path = resolve_env_path(env["TUN_CONFIG"].strip(), repo_root)
+    else:
+        out_path = repo_root / "configs" / "tun.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"[OK] wrote TUN config -> {out_path} (uplink={uplink}, dns_excludes={len(system_dns)})")
 
-    if args.canary_output:
+    canary_output = args.canary_output
+    if canary_output is None and env.get("CANARY_CONFIG", "").strip():
+        canary_output = str(resolve_env_path(env["CANARY_CONFIG"].strip(), repo_root))
+    if canary_output:
         canary_cfg = build_canary_config(
             canary_ip=env.get("CANARY_IP") or "142.251.154.120",
             tun_ipv4=tun_ipv4,
             core_host=core_host,
             core_port=core_port,
         )
-        cpath = Path(args.canary_output)
+        cpath = Path(canary_output).expanduser()
         cpath.parent.mkdir(parents=True, exist_ok=True)
         cpath.write_text(json.dumps(canary_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print(f"[OK] wrote canary config -> {cpath}")
 
     if args.core_egress_output:
-        epath = Path(args.core_egress_output)
+        epath = Path(args.core_egress_output).expanduser()
         epath.parent.mkdir(parents=True, exist_ok=True)
         epath.write_text(
             json.dumps({"bind_interface": uplink}, indent=2) + "\n",
@@ -542,4 +641,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError) as exc:
+        print(f"[FAIL] {exc}", file=sys.stderr)
+        raise SystemExit(2)

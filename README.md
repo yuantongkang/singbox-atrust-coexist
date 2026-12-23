@@ -78,16 +78,16 @@ macOS 下 **sing-box TUN（1.14+）** 与 **深信服 aTrust**、**ZeroTier**、
 cp coexist.env.example coexist.env
 # 按你的实际环境编辑 coexist.env（物理网卡、系统 DNS、企业域名/公网段、可选探针）
 
-# 渲染 configs/tun.json（自动校验共存不变量，可选 --auto-detect-dns 自动读取 scutil --dns）
+# 渲染 coexist.env 中 TUN_CONFIG / CANARY_CONFIG 指定的路径（默认 configs/tun.json）
+# 自动校验共存不变量，可选 --auto-detect-dns 自动读取 scutil --dns
 python3 scripts/render-config.py --auto-detect-dns \
-  --canary-output configs/canary.json \
   --core-egress-output configs/core-egress.json
 
 # 用 sing-box 校验生成的配置
 sing-box check -c configs/tun.json
 ```
 
-> 建议把 SagerNet 官方 `geoip-cn.srs` 下载到本地，在 `coexist.env` 中填写 `GEOIP_CN_PATH`，可实现零延迟离线启动；留空时默认使用官方 `remote` 规则集并通过 `existing-core` 下载。
+> 建议把 SagerNet 官方 `geoip-cn.srs` 下载到本地，在 `coexist.env` 中填写 `GEOIP_CN_PATH`，可实现零延迟离线启动；留空时默认使用官方 `remote` 规则集并通过 `existing-core` 下载。相对路径按仓库根目录解析，并会以绝对路径写入配置，避免 LaunchDaemon 因工作目录不同而找不到规则集；文件不存在时渲染器会直接失败。
 
 ### 3. （可选）先做 25 秒单 IP 金丝雀预演
 
@@ -112,7 +112,7 @@ sudo ./scripts/trial-tun.sh start
 6. 国内直连及可选 `CORP_HTTP_URLS` 保持直连可用。
 7. 若 Tailscale 在线：`100.100.100.100`、在线 peer 与可选 `TAILSCALE_PROBE_IPS` 仍走 Tailscale `utun`，且 exit node 未启用。
 
-**任意一项门禁不通过，脚本自动停止 TUN 并恢复系统路由。**
+**任意一项门禁不通过，脚本自动停止 TUN 并恢复系统路由。** 启动过程有互斥锁；验证期间发生 Ctrl-C、SIGTERM 或任意未预期错误也会触发回滚，停止时只终止命令行与当前配置完全匹配的 sing-box 进程。
 
 查看状态 / 只读体检 / 关闭临时 TUN：
 
@@ -133,6 +133,8 @@ sudo ./scripts/install-tun.sh install
 # 停用并移除开机自启
 sudo ./scripts/install-tun.sh uninstall
 ```
+
+安装前会校验配置不变量、`sing-box check`、上行网卡、上游核心监听、默认路由/`PrimaryInterface` 以及 Tailscale exit node。启动后若服务未保持运行、TUN 未出现或默认路由发生变化，会卸载服务并删除 plist；配置与日志仍保留在 `/Library/Application Support/sing-box-tun` 便于排查。
 
 > **关停顺序提醒**：关闭整个代理时，务必**先停止/卸载 TUN，再停止 7890 核心**，避免 TUN 把公网流量发往已关闭的 `127.0.0.1:7890`。
 
@@ -174,7 +176,7 @@ TAILSCALE_DNS_EXPECTED_IP="100.x.y.z"
 ## 本地测试与校验
 
 ```bash
-# 运行离线单测（配置不变量、渲染器边界校验、脚本语法、脱敏检查）
+# 运行离线单测（配置不变量、路径解析、Tailscale/ZeroTier JSON 解析、脚本语法、脱敏检查）
 python3 -m unittest discover -s tests -v
 
 # 用 sing-box 校验所有示例配置
