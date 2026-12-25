@@ -82,6 +82,10 @@
         "outbound": "direct-native"
       },
       {
+        "action": "sniff",
+        "timeout": "300ms"
+      },
+      {
         "domain_suffix": [
           "corp.example.com",
           "corp.example.cn",

@@ -6,7 +6,7 @@ set -u
 
 # shellcheck source=common.sh
 source "$(cd -- "$(dirname -- "$0")" && pwd -P)/common.sh"
-load_coexist_env
+load_active_env
 
 BIN="$(resolve_repo_path "${SINGBOX_BIN:-/opt/homebrew/bin/sing-box}")"
 CONF="$(resolve_repo_path "${TUN_CONFIG:-./configs/tun.json}")"
@@ -26,6 +26,21 @@ section() { printf '\n== %s ==\n' "$*"; }
 ok()      { printf '  [OK]   %s\n' "$*"; }
 warn()    { printf '  [WARN] %s\n' "$*"; }
 bad()     { printf '  [FAIL] %s\n' "$*"; fail=$((fail + 1)); }
+
+section "Active Network Profile"
+printf '  active profile: %s (source=%s, matched=%s)\n' \
+  "${COEXIST_ACTIVE_PROFILE:-base}" "${COEXIST_PROFILE_SOURCE:-unknown}" "${COEXIST_PROFILE_MATCHED:-0}"
+printf '  network: interface=%s gateway=%s ipv6=%s aTrust=%s dns=%s\n' \
+  "${COEXIST_NET_DEFAULT_INTERFACE:-unknown}" "${COEXIST_NET_GATEWAY:-unknown}" \
+  "${COEXIST_NET_IPV6:-unknown}" "${COEXIST_NET_ATRUST:-unknown}" "${COEXIST_NET_DNS:-unknown}"
+freshness="$(runtime_freshness || true)"
+if [ "$freshness" = "fresh" ]; then
+  ok "runtime state matches the current network ($(runtime_active_profile))"
+elif [ "$freshness" = "missing" ]; then
+  warn "runtime state missing; run ./scripts/apply-profile.sh auto to refresh"
+else
+  warn "runtime state is ${freshness:-unknown} for the current network; run ./scripts/apply-profile.sh auto before starting/restarting TUN"
+fi
 
 section "Config Invariants"
 if [ -f "$CONF" ]; then
@@ -217,6 +232,27 @@ if [ -n "${CORP_HTTP_URLS:-}" ]; then
       *)     bad "direct $url -> HTTP $code" ;;
     esac
   done
+fi
+
+if [ -n "${BLOCKED_HTTP_URLS:-}" ]; then
+  section "Blocked-domain Proxy Probes"
+  if [ -f "$CONF" ]; then
+    core_addr="$(config_core_endpoint "$CONF" || true)"
+    if [ -n "$core_addr" ]; then
+      read -r core_host core_port <<< "$core_addr"
+      for url in $BLOCKED_HTTP_URLS; do
+        code="$(/usr/bin/curl -q --noproxy '' --proxy "http://${core_host}:${core_port}" --connect-timeout 5 --max-time 12 -sS -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || echo 000)"
+        case "$code" in
+          2*|3*) ok "blocked-domain proxy $url -> HTTP $code (via ${core_host}:${core_port})" ;;
+          *)     bad "blocked-domain proxy $url -> HTTP $code (via ${core_host}:${core_port})" ;;
+        esac
+      done
+    else
+      bad "cannot read core endpoint from $CONF for blocked-domain probes"
+    fi
+  else
+    bad "rendered TUN config not found: $CONF"
+  fi
 fi
 
 if [ -n "${ZEROTIER_PROBE_IPS:-}" ] || command -v zerotier-cli >/dev/null 2>&1; then

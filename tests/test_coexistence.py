@@ -1,4 +1,6 @@
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -6,6 +8,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -238,6 +241,527 @@ resolver #2
                 RENDER.validate_tun_config(broken)
 
 
+class NetworkProfileTests(unittest.TestCase):
+    @staticmethod
+    def office_context(**overrides):
+        ctx = {
+            "default_interface": "en7",
+            "gateway": "172.16.32.1",
+            "ipv6_available": False,
+            "system_dns": ["223.5.5.5", "119.29.29.29"],
+            "atrust_interface": "utun5",
+            "atrust_online": True,
+            "tailscale_interface": "utun3",
+            "ssid": "OfficeWiFi",
+        }
+        ctx.update(overrides)
+        return ctx
+
+    @staticmethod
+    def home_context(**overrides):
+        ctx = {
+            "default_interface": "en0",
+            "gateway": "192.168.1.1",
+            "ipv6_available": True,
+            "system_dns": ["223.5.5.5"],
+            "atrust_interface": None,
+            "atrust_online": False,
+            "tailscale_interface": "utun3",
+            "ssid": "HomeWiFi",
+        }
+        ctx.update(overrides)
+        return ctx
+
+    def write_profile_tree(self, tmp_path: Path):
+        profiles_dir = tmp_path / "profiles"
+        profiles_dir.mkdir()
+        (profiles_dir / "office.env").write_text(
+            "\n".join(
+                [
+                    'MATCH_ATRUST="online"',
+                    'MATCH_GATEWAY_CIDR="172.16.0.0/12"',
+                    'MATCH_IPV6="no"',
+                    'UPLINK_INTERFACE="auto"',
+                    'SYSTEM_DNS_IPS="auto"',
+                    'TUN_IPV6=""',
+                    'GEOIP_CN_MODE="route"',
+                    'BLOCKED_DOMAINS="douyin.com *.game.example.com Douyin.com"',
+                    'CORE_BLOCKED_OUTBOUND="proxy"',
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (profiles_dir / "home.env").write_text(
+            "\n".join(
+                [
+                    'MATCH_ATRUST="offline"',
+                    'MATCH_GATEWAY_CIDR="192.168.0.0/16"',
+                    'UPLINK_INTERFACE="auto"',
+                    'SYSTEM_DNS_IPS="auto"',
+                    'TUN_IPV6="auto"',
+                    'GEOIP_CN_MODE="exclude"',
+                    'BLOCKED_DOMAINS=""',
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        env_file = tmp_path / "coexist.env"
+        env_file.write_text(
+            "\n".join(
+                [
+                    'COEXIST_PROFILE="auto"',
+                    f'PROFILES_DIR="{profiles_dir}"',
+                    'UPLINK_INTERFACE="auto"',
+                    'SYSTEM_DNS_IPS="auto"',
+                    'TUN_IPV6="auto"',
+                    'TUN_IPV4="172.31.255.1/30"',
+                    'CORE_PORT="7890"',
+                    'GEOIP_CN_MODE="exclude"',
+                    'GEOIP_CN_PATH=""',
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return env_file
+
+    def test_parse_network_detection_fixtures(self):
+        route_sample = """
+   route to: default
+destination: default
+       mask: default
+    gateway: 172.16.32.1
+  interface: en0
+      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>
+"""
+        self.assertEqual(
+            RENDER.parse_route_get(route_sample),
+            {"gateway": "172.16.32.1", "interface": "en0"},
+        )
+
+        self.assertFalse(
+            RENDER.parse_ifconfig_global_ipv6(
+                "en0: flags=8863<UP>\n\tinet6 fe80::1%en0 prefixlen 64 scopeid 0x5\n"
+            )
+        )
+        self.assertFalse(
+            RENDER.parse_ifconfig_global_ipv6(
+                "en0: flags=8863<UP>\n\tinet6 fd7a:115c:a1e0::6701:2a17 prefixlen 64\n"
+            )
+        )
+        self.assertTrue(
+            RENDER.parse_ifconfig_global_ipv6(
+                "en0: flags=8863<UP>\n\tinet6 240e:3b7:1234::1 prefixlen 64 autoconf\n"
+            )
+        )
+
+        ifconfig_sample = """
+utun0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380
+\tinet 10.8.76.137 --> 10.8.76.137 netmask 0xffffff00
+utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
+\tinet 100.64.1.2 --> 100.64.1.2 netmask 0xffffffff
+"""
+        self.assertEqual(RENDER.parse_ifconfig_tailscale_utun(ifconfig_sample), "utun5")
+        self.assertEqual(RENDER.parse_ifconfig_tailscale_utun(""), "")
+
+    def test_profile_matching_conditions_and_specificity(self):
+        context = self.office_context()
+        full_office = {
+            "MATCH_ATRUST": "online",
+            "MATCH_GATEWAY_CIDR": "172.16.0.0/12",
+            "MATCH_IPV6": "no",
+            "MATCH_DEFAULT_INTERFACE": "en0 en7",
+            "MATCH_SSID": "OfficeWiFi GuestWiFi",
+        }
+        matched, specificity = RENDER.evaluate_profile_match(full_office, context)
+        self.assertTrue(matched)
+        self.assertEqual(specificity, 5)
+
+        for overrides in (
+            {"atrust_online": False},
+            {"ipv6_available": True},
+            {"default_interface": "en9"},
+            {"gateway": "192.168.1.1"},
+            {"ssid": ""},
+        ):
+            matched, _ = RENDER.evaluate_profile_match(
+                full_office, self.office_context(**overrides)
+            )
+            self.assertFalse(matched, overrides)
+
+        with self.assertRaises(ValueError):
+            RENDER.evaluate_profile_match({"MATCH_ATRUST": "maybe"}, context)
+        with self.assertRaises(ValueError):
+            RENDER.evaluate_profile_match({"MATCH_GATEWAY_CIDR": "not-a-cidr"}, context)
+        with self.assertRaises(ValueError):
+            RENDER.evaluate_profile_match({"MATCH_IPV6": "sometimes"}, context)
+        with self.assertRaises(ValueError):
+            RENDER.evaluate_profile_match({"MATCH_UNKNOWN": "x"}, context)
+
+        profiles = {
+            "office": {"MATCH_GATEWAY_CIDR": "172.16.0.0/12"},
+            "office_specific": {
+                "MATCH_GATEWAY_CIDR": "172.16.0.0/12",
+                "MATCH_ATRUST": "online",
+            },
+            "home": {"MATCH_GATEWAY_CIDR": "192.168.0.0/16"},
+        }
+        name, env, specificity = RENDER.select_profile(profiles, context)
+        self.assertEqual((name, specificity), ("office_specific", 2))
+        self.assertEqual(env["MATCH_ATRUST"], "online")
+
+        ambiguous = {
+            "a": {"MATCH_GATEWAY_CIDR": "172.16.0.0/12"},
+            "b": {"MATCH_GATEWAY_CIDR": "172.16.0.0/16"},
+        }
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            RENDER.select_profile(ambiguous, context)
+
+        name, env, specificity = RENDER.select_profile(
+            {"home": profiles["home"]}, context
+        )
+        self.assertEqual((name, env, specificity), ("base", {}, 0))
+        with self.assertRaisesRegex(ValueError, "no network profile matched"):
+            RENDER.select_profile(
+                {"home": profiles["home"]}, context, require_match=True
+            )
+
+    def test_resolve_effective_env_auto_values_and_blocked_domains(self):
+        base = {
+            "UPLINK_INTERFACE": "auto",
+            "SYSTEM_DNS_IPS": "auto",
+            "TUN_IPV6": "auto",
+            "GEOIP_CN_MODE": "exclude",
+            "BLOCKED_DOMAINS": "",
+        }
+        office = dict(
+            base,
+            TUN_IPV6="",
+            GEOIP_CN_MODE="route",
+            BLOCKED_DOMAINS="douyin.com *.game.example.com Douyin.com",
+        )
+        effective = RENDER.resolve_effective_env(office, self.office_context())
+        self.assertEqual(effective["UPLINK_INTERFACE"], "en7")
+        self.assertEqual(effective["SYSTEM_DNS_IPS"], "223.5.5.5 119.29.29.29")
+        self.assertEqual(effective["TUN_IPV6"], "")
+        self.assertEqual(effective["GEOIP_CN_MODE"], "route")
+        self.assertEqual(
+            effective["BLOCKED_DOMAINS"], "douyin.com game.example.com"
+        )
+        self.assertEqual(effective["CORE_BLOCKED_OUTBOUND"], "proxy")
+
+        home = RENDER.resolve_effective_env(base, self.home_context())
+        self.assertEqual(home["UPLINK_INTERFACE"], "en0")
+        self.assertEqual(home["TUN_IPV6"], RENDER.DEFAULT_TUN_IPV6)
+        self.assertEqual(home["SYSTEM_DNS_IPS"], "223.5.5.5")
+
+        with self.assertRaisesRegex(ValueError, "BLOCKED_DOMAINS requires GEOIP_CN_MODE=route"):
+            RENDER.resolve_effective_env(
+                dict(base, GEOIP_CN_MODE="exclude", BLOCKED_DOMAINS="douyin.com"),
+                self.office_context(),
+            )
+        with self.assertRaisesRegex(ValueError, "invalid BLOCKED_DOMAINS"):
+            RENDER.resolve_effective_env(
+                dict(base, BLOCKED_DOMAINS="bad_domain"), self.office_context()
+            )
+        with self.assertRaisesRegex(ValueError, "not IP addresses"):
+            RENDER.resolve_effective_env(
+                dict(base, BLOCKED_DOMAINS="1.2.3.4"), self.office_context()
+            )
+        with self.assertRaisesRegex(ValueError, "GEOIP_CN_MODE"):
+            RENDER.resolve_effective_env(
+                dict(base, GEOIP_CN_MODE="proxy"), self.office_context()
+            )
+        with self.assertRaisesRegex(ValueError, "no physical en"):
+            RENDER.resolve_effective_env(base, self.office_context(default_interface=""))
+
+    def test_build_tun_config_office_route_mode_with_blocked_domains(self):
+        cfg = RENDER.build_tun_config(
+            uplink_interface="en7",
+            system_dns_ips=["223.5.5.5"],
+            corp_domains=["corp.example.com"],
+            geoip_cn_mode="route",
+            blocked_domains=["Douyin.com", "*.game.example.com", "douyin.com"],
+            tun_ipv6=None,
+        )
+        tun = cfg["inbounds"][0]
+        self.assertNotIn("route_exclude_address_set", tun)
+        self.assertEqual(tun["address"], ["172.31.255.1/30"])
+        self.assertEqual(tun["route_address"], ["0.0.0.0/0"])
+        self.assertFalse(any(":" in cidr for cidr in tun["route_exclude_address"]))
+
+        rules = cfg["route"]["rules"]
+        sniff_index = next(i for i, r in enumerate(rules) if r.get("action") == "sniff")
+        blocked_index = next(
+            i
+            for i, r in enumerate(rules)
+            if r.get("outbound") == "existing-core" and r.get("domain_suffix")
+        )
+        geoip_index = next(
+            i for i, r in enumerate(rules) if "geoip-cn" in (r.get("rule_set") or [])
+        )
+        corp_index = next(
+            i
+            for i, r in enumerate(rules)
+            if r.get("outbound") == "native" and "corp.example.com" in (r.get("domain_suffix") or [])
+        )
+        self.assertLess(sniff_index, blocked_index)
+        self.assertLess(blocked_index, corp_index)
+        self.assertLess(corp_index, geoip_index)
+        self.assertEqual(rules[blocked_index]["domain_suffix"], ["douyin.com", "game.example.com"])
+        self.assertEqual(rules[geoip_index]["outbound"], "uplink")
+        self.assertEqual(cfg["route"]["final"], "existing-core")
+
+        with self.assertRaisesRegex(ValueError, "blocked_domains require geoip_cn_mode='route'"):
+            RENDER.build_tun_config(blocked_domains=["douyin.com"])
+
+        cfg_off = RENDER.build_tun_config(
+            geoip_cn_mode="off", blocked_domains=["douyin.com"], tun_ipv6=None
+        )
+        RENDER.validate_tun_config(cfg_off)
+        self.assertNotIn("route_exclude_address_set", cfg_off["inbounds"][0])
+        self.assertNotIn("rule_set", cfg_off["route"])
+
+    def test_validator_rejects_unsafe_office_rule_ordering(self):
+        base = RENDER.build_tun_config(
+            geoip_cn_mode="route",
+            blocked_domains=["douyin.com"],
+            tun_ipv6=None,
+        )
+        self.assertNotIn("route_exclude_address_set", base["inbounds"][0])
+
+        def block_index(c):
+            return next(
+                i
+                for i, r in enumerate(c["route"]["rules"])
+                if r.get("outbound") == "existing-core" and r.get("domain_suffix")
+            )
+
+        def drop_sniff(c):
+            c["route"]["rules"] = [
+                r for r in c["route"]["rules"] if r.get("action") != "sniff"
+            ]
+
+        def bubble_geoip_before_blocked(c):
+            rules = c["route"]["rules"]
+            gi = next(i for i, r in enumerate(rules) if "geoip-cn" in (r.get("rule_set") or []))
+            bi = block_index(c)
+            geoip_rule = rules.pop(gi)
+            rules.insert(bi, geoip_rule)
+
+        mutations = (
+            drop_sniff,
+            bubble_geoip_before_blocked,
+            lambda c: next(
+                r for r in c["route"]["rules"] if "geoip-cn" in (r.get("rule_set") or [])
+            ).__setitem__("outbound", "native"),
+            lambda c: c["route"]["rules"].__setitem__(
+                slice(None),
+                [
+                    r
+                    for r in c["route"]["rules"]
+                    if "geoip-cn" not in (r.get("rule_set") or [])
+                ],
+            ),
+            lambda c: c["inbounds"][0].__setitem__(
+                "route_exclude_address_set", ["geoip-cn"]
+            ),
+        )
+        for mutator in mutations:
+            broken = json.loads(json.dumps(base))
+            mutator(broken)
+            with self.assertRaises(ValueError):
+                RENDER.validate_tun_config(broken)
+
+        exclude_base = RENDER.build_tun_config(blocked_domains=[])
+        broken = json.loads(json.dumps(exclude_base))
+        sniff_index = next(
+            i for i, r in enumerate(broken["route"]["rules"]) if r.get("action") == "sniff"
+        )
+        broken["route"]["rules"].insert(
+            sniff_index + 1,
+            {"domain_suffix": ["douyin.com"], "outbound": "existing-core"},
+        )
+        with self.assertRaisesRegex(ValueError, "blocked-domain rules cannot work"):
+            RENDER.validate_tun_config(broken)
+
+        broken_v6 = json.loads(json.dumps(base))
+        broken_v6["inbounds"][0]["route_address"].append("2000::/3")
+        with self.assertRaisesRegex(ValueError, "IPv6 routes"):
+            RENDER.validate_tun_config(broken_v6)
+
+    def test_cli_auto_profile_renders_office_and_home_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env_file = self.write_profile_tree(tmp_path)
+            tun_out = tmp_path / "tun.json"
+            state_out = tmp_path / "runtime.env"
+            blocked_out = tmp_path / "rulesets" / "blocked-domains.json"
+            snippet_out = tmp_path / "rulesets" / "core-blocked-snippet.json"
+
+            with mock.patch.object(
+                RENDER, "detect_network_context", return_value=self.office_context()
+            ) as detect:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = RENDER.main(
+                        [
+                            "--env-file",
+                            str(env_file),
+                            "--profile",
+                            "auto",
+                            "--output",
+                            str(tun_out),
+                            "--state-output",
+                            str(state_out),
+                            "--blocked-ruleset-output",
+                            str(blocked_out),
+                            "--core-blocked-snippet-output",
+                            str(snippet_out),
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                detect.assert_called_once()
+
+                tun_cfg = json.loads(tun_out.read_text("utf-8"))
+                RENDER.validate_tun_config(tun_cfg)
+                tun = tun_cfg["inbounds"][0]
+                self.assertNotIn("route_exclude_address_set", tun)
+                self.assertEqual(tun["route_address"], ["0.0.0.0/0"])
+                self.assertEqual(
+                    next(o for o in tun_cfg["outbounds"] if o["tag"] == "uplink")["bind_interface"],
+                    "en7",
+                )
+                self.assertIn(
+                    {"domain_suffix": ["douyin.com", "game.example.com"], "outbound": "existing-core"},
+                    tun_cfg["route"]["rules"],
+                )
+                self.assertIn(
+                    {"rule_set": ["geoip-cn"], "outbound": "uplink"},
+                    tun_cfg["route"]["rules"],
+                )
+
+                state_text = state_out.read_text("utf-8")
+                self.assertIn("COEXIST_ACTIVE_PROFILE=office\n", state_text)
+                self.assertIn("COEXIST_PROFILE_MATCHED=1\n", state_text)
+                self.assertIn("COEXIST_NET_GATEWAY=172.16.32.1\n", state_text)
+                self.assertIn("UPLINK_INTERFACE=en7\n", state_text)
+                self.assertIn("SYSTEM_DNS_IPS=223.5.5.5 119.29.29.29\n", state_text)
+                self.assertIn("TUN_IPV6=\n", state_text)
+                self.assertIn("GEOIP_CN_MODE=route\n", state_text)
+                self.assertIn("BLOCKED_DOMAINS=douyin.com game.example.com\n", state_text)
+                fingerprint = next(
+                    line.split("=", 1)[1]
+                    for line in state_text.splitlines()
+                    if line.startswith("COEXIST_FINGERPRINT=")
+                )
+
+                ruleset = json.loads(blocked_out.read_text("utf-8"))
+                self.assertEqual(ruleset["version"], 3)
+                self.assertEqual(
+                    ruleset["rules"],
+                    [{"domain_suffix": ["douyin.com", "game.example.com"]}],
+                )
+                snippet = json.loads(snippet_out.read_text("utf-8"))
+                self.assertEqual(
+                    Path(snippet["route"]["rule_set"][0]["path"]).resolve(),
+                    blocked_out.resolve(),
+                )
+                self.assertEqual(snippet["route"]["rules"][0]["action"], "sniff")
+                self.assertEqual(
+                    snippet["route"]["rules"][1],
+                    {"rule_set": ["blocked-domains"], "outbound": "proxy"},
+                )
+
+                with contextlib.redirect_stdout(io.StringIO()) as fp_out:
+                    self.assertEqual(
+                        RENDER.main(
+                            ["--env-file", str(env_file), "--profile", "auto", "--fingerprint"]
+                        ),
+                        0,
+                    )
+                self.assertEqual(fp_out.getvalue().strip(), fingerprint)
+
+                with contextlib.redirect_stdout(io.StringIO()) as detect_out:
+                    self.assertEqual(
+                        RENDER.main(
+                            ["--env-file", str(env_file), "--profile", "auto", "--detect-json"]
+                        ),
+                        0,
+                    )
+                detect_payload = json.loads(detect_out.getvalue())
+                self.assertEqual(detect_payload["profile"], "office")
+                self.assertTrue(detect_payload["matched"])
+                self.assertEqual(detect_payload["uplink_interface"], "en7")
+                self.assertEqual(detect_payload["geoip_cn_mode"], "route")
+                self.assertEqual(detect_payload["blocked_domains"], ["douyin.com", "game.example.com"])
+
+            with mock.patch.object(
+                RENDER, "detect_network_context", return_value=self.home_context()
+            ):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(
+                        RENDER.main(
+                            [
+                                "--env-file",
+                                str(env_file),
+                                "--profile",
+                                "auto",
+                                "--output",
+                                str(tun_out),
+                                "--state-output",
+                                str(state_out),
+                                "--blocked-ruleset-output",
+                                str(blocked_out),
+                                "--core-blocked-snippet-output",
+                                str(snippet_out),
+                            ]
+                        ),
+                        0,
+                    )
+            home_cfg = json.loads(tun_out.read_text("utf-8"))
+            RENDER.validate_tun_config(home_cfg)
+            home_tun = home_cfg["inbounds"][0]
+            self.assertEqual(home_tun["route_exclude_address_set"], ["geoip-cn"])
+            self.assertIn("2000::/3", home_tun["route_address"])
+            self.assertNotIn(
+                {"rule_set": ["geoip-cn"], "outbound": "uplink"}, home_cfg["route"]["rules"]
+            )
+            self.assertEqual(json.loads(blocked_out.read_text("utf-8"))["rules"], [])
+            home_state = state_out.read_text("utf-8")
+            self.assertIn("COEXIST_ACTIVE_PROFILE=home\n", home_state)
+            self.assertIn("GEOIP_CN_MODE=exclude\n", home_state)
+            self.assertIn(f"TUN_IPV6={RENDER.DEFAULT_TUN_IPV6}\n", home_state)
+
+    def test_profile_examples_parse_and_match_their_intended_network(self):
+        profiles_dir = REPO_ROOT / "profiles"
+        office = RENDER.load_env_file(profiles_dir / "office.env.example")
+        home = RENDER.load_env_file(profiles_dir / "home.env.example")
+        office_example_context = self.office_context(gateway="10.12.34.1")
+        matched, specificity = RENDER.evaluate_profile_match(office, office_example_context)
+        self.assertTrue(matched)
+        self.assertGreaterEqual(specificity, 1)
+        matched, _ = RENDER.evaluate_profile_match(home, self.home_context())
+        self.assertTrue(matched)
+        self.assertGreaterEqual(len(office["BLOCKED_DOMAINS"].split()), 5)
+        self.assertEqual(office["GEOIP_CN_MODE"], "route")
+        self.assertEqual(home["GEOIP_CN_MODE"], "exclude")
+
+        # *.env.example must never be auto-loaded as a live profile.
+        loaded = RENDER._load_profiles(profiles_dir)
+        self.assertFalse(any(name.endswith(".example") for name in loaded))
+
+    def test_core_snippet_example_sniffs_before_domain_rule(self):
+        core = json.loads((REPO_ROOT / "configs" / "core-snippet.example.json").read_text("utf-8"))
+        rules = core["route"]["rules"]
+        sniff_index = next(i for i, r in enumerate(rules) if r.get("action") == "sniff")
+        domain_index = next(
+            i for i, r in enumerate(rules) if r.get("domain_suffix") is not None
+        )
+        self.assertLess(sniff_index, domain_index)
+
+
 class RepoHygieneTests(unittest.TestCase):
     def run_common_bash(self, script, *args, input_text=None, extra_env=None):
         env = os.environ.copy()
@@ -329,6 +853,41 @@ class RepoHygieneTests(unittest.TestCase):
                 sample += "DNS configuration (for scoped queries)\n  nameserver[0] : 198.51.100.53\n"
                 result = subprocess.run(command, input=sample, capture_output=True, text=True, check=True)
                 self.assertEqual(result.stdout.strip(), preferred_dns)
+
+    def test_runtime_env_loader_overlays_base_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            runtime = tmp_path / "runtime.env"
+            runtime.write_text(
+                "\n".join(
+                    [
+                        "# generated runtime state",
+                        "COEXIST_ACTIVE_PROFILE=office",
+                        "COEXIST_TEST_VALUE=office",
+                        "COEXIST_TEST_SPACES=one two three",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            env_file = tmp_path / "coexist.env"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        f'RUNTIME_STATE="{runtime}"',
+                        'COEXIST_TEST_VALUE="base"',
+                        'COEXIST_TEST_SPACES="base spaces"',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            result = self.run_common_bash(
+                'source "$1"; COEXIST_ENV="$2" load_active_env; '
+                'printf "%s|%s|%s\\n" "$COEXIST_TEST_VALUE" "$COEXIST_ACTIVE_PROFILE" "$COEXIST_TEST_SPACES"',
+                str(env_file),
+            )
+            self.assertEqual(result.stdout.strip(), "office|office|one two three")
 
     def test_shell_scripts_pass_bash_syntax_check(self):
         scripts = sorted((REPO_ROOT / "scripts").glob("*.sh"))

@@ -10,7 +10,7 @@ set -euo pipefail
 
 # shellcheck source=common.sh
 source "$(cd -- "$(dirname -- "$0")" && pwd -P)/common.sh"
-load_coexist_env
+load_active_env
 
 BIN="$(resolve_repo_path "${SINGBOX_BIN:-/opt/homebrew/bin/sing-box}")"
 CONF="$(resolve_repo_path "${TUN_CONFIG:-./configs/tun.json}")"
@@ -21,6 +21,10 @@ if [ -f "$CONF" ]; then
   [ -n "$config_tun_ip" ] && TUN_IP="$config_tun_ip"
 fi
 LABEL="${LAUNCHD_LABEL:-com.singbox.tun}"
+WATCH_LABEL="${LABEL}.watch"
+WATCH_PLIST="/Library/LaunchDaemons/$WATCH_LABEL.plist"
+WATCH_ENABLED="${WATCH_NETWORK:-1}"
+WATCH_INTERVAL="${WATCH_INTERVAL:-15}"
 DST_DIR="/Library/Application Support/sing-box-tun"
 PLIST="/Library/LaunchDaemons/$LABEL.plist"
 TRIAL_PID_FILE="/var/run/singbox-tun-trial/singbox-tun.pid"
@@ -46,11 +50,64 @@ bootout() {
   return 1
 }
 
+bootout_watch() {
+  launchctl bootout "system/$WATCH_LABEL" >/dev/null 2>&1 || true
+  for _ in $(seq 1 25); do
+    launchctl print "system/$WATCH_LABEL" >/dev/null 2>&1 || return 0
+    sleep 0.2
+  done
+  echo "[FAIL] LaunchDaemon $WATCH_LABEL is still loaded after bootout." >&2
+  return 1
+}
+
+install_watch_plist() {
+  [ -x "$SCRIPTS_DIR/watch-network.sh" ] || {
+    echo "[FAIL] watcher script missing or not executable: $SCRIPTS_DIR/watch-network.sh" >&2
+    return 1
+  }
+  cat > "$WATCH_PLIST" <<PLIST_EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>$WATCH_LABEL</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/bash</string>
+		<string>$SCRIPTS_DIR/watch-network.sh</string>
+		<string>--daemon</string>
+		<string>--interval</string>
+		<string>$WATCH_INTERVAL</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>StandardOutPath</key>
+	<string>$DST_DIR/watch-network.log</string>
+	<key>StandardErrorPath</key>
+	<string>$DST_DIR/watch-network.log</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+</dict>
+</plist>
+PLIST_EOF
+  chmod 644 "$WATCH_PLIST"
+  chown root:wheel "$WATCH_PLIST"
+}
+
 rollback_install() {
   local reason="$1"
   echo "[ROLLBACK] install failed: $reason" >&2
   bootout || true
-  rm -f "$PLIST"
+  bootout_watch || true
+  rm -f "$PLIST" "$WATCH_PLIST"
   if [ -s "$DST_DIR/sing-box.log" ]; then
     echo "--- sing-box log tail ---" >&2
     tail -n 15 "$DST_DIR/sing-box.log" >&2
@@ -96,6 +153,14 @@ preflight_install() {
     exit 1
   fi
   "$BIN" check -c "$CONF"
+
+  local freshness
+  freshness="$(runtime_freshness || true)"
+  if [ "$freshness" = "stale" ] || [ "$freshness" = "error" ]; then
+    echo "[FAIL] 当前网络与已渲染的 profile 不一致（runtime state freshness=${freshness:-unknown}）。" >&2
+    echo "[HINT] 先运行 ./scripts/apply-profile.sh auto，再安装/重载 TUN。" >&2
+    exit 1
+  fi
 
   uplink_if="$(config_uplink_interface "$CONF")" || {
     echo "[FAIL] cannot read uplink interface from $CONF" >&2
@@ -209,19 +274,82 @@ PLIST_EOF
   cur_pri="$(primary_iface || true)"
   [ "$cur_def" = "$BASELINE_DEFAULT_IF" ] && [ "$cur_pri" = "$BASELINE_PRIMARY_IF" ] ||
     rollback_install "default route or PrimaryInterface changed (default=${cur_def:-none}, primary=${cur_pri:-none})"
+
+  if [ "$WATCH_ENABLED" != "0" ]; then
+    install_watch_plist || rollback_install "network watcher plist could not be written"
+    bootout_watch || rollback_install "existing network watcher could not be unloaded"
+    launchctl bootstrap system "$WATCH_PLIST" || rollback_install "network watcher bootstrap failed"
+    echo "[OK] network watcher $WATCH_LABEL watches every ${WATCH_INTERVAL}s and reapplies profile changes"
+  fi
+
   echo "[OK] installed and started LaunchDaemon $LABEL"
   echo "[OK] TUN interface $tun_if is active; run ./scripts/verify-tun.sh for full coexistence checks"
+}
+
+cmd_reapply() {
+  local backup="$DST_DIR/config.json.reapply-backup"
+  local had_previous=0 started=0 tun_if="" cur_def cur_pri
+
+  [ "$(id -u)" -eq 0 ] || { echo "[FAIL] root required: sudo $0 reapply" >&2; exit 1; }
+  launchctl print "system/$LABEL" >/dev/null 2>&1 || {
+    echo "[FAIL] LaunchDaemon $LABEL is not loaded; run install first." >&2
+    exit 1
+  }
+  preflight_install
+  /usr/bin/install -d -m 755 -o root -g wheel "$DST_DIR"
+  if [ -f "$DST_DIR/config.json" ]; then
+    cp -p "$DST_DIR/config.json" "$backup" || { echo "[FAIL] cannot back up current config" >&2; exit 1; }
+    had_previous=1
+  fi
+  /usr/bin/install -m 600 -o root -g wheel "$CONF" "$DST_DIR/config.json" || {
+    echo "[FAIL] cannot install new config into $DST_DIR" >&2
+    exit 1
+  }
+
+  rollback_reapply() {
+    echo "[ROLLBACK] reapply failed: $1" >&2
+    if [ "$had_previous" -eq 1 ] && [ -f "$backup" ]; then
+      cp -p "$backup" "$DST_DIR/config.json"
+      launchctl kickstart -k "system/$LABEL" >/dev/null 2>&1 || true
+    fi
+    exit 1
+  }
+
+  launchctl kickstart -k "system/$LABEL" || rollback_reapply "launchctl kickstart failed"
+  for _ in $(seq 1 40); do
+    if launchctl print "system/$LABEL" 2>/dev/null | grep -q 'state = running'; then
+      tun_if="$(find_tun_if "$TUN_IP" || true)"
+      if [ -n "$tun_if" ]; then
+        started=1
+        break
+      fi
+    fi
+    sleep 0.2
+  done
+  [ "$started" -eq 1 ] || rollback_reapply "LaunchDaemon did not keep running with TUN interface $TUN_IP"
+
+  cur_def="$(route_if default || true)"
+  cur_pri="$(primary_iface || true)"
+  [ "$cur_def" = "$BASELINE_DEFAULT_IF" ] && [ "$cur_pri" = "$BASELINE_PRIMARY_IF" ] ||
+    rollback_reapply "default route or PrimaryInterface changed (default=${cur_def:-none}, primary=${cur_pri:-none})"
+
+  rm -f "$backup"
+  echo "[OK] reapplied $CONF -> $DST_DIR/config.json ($LABEL, iface=$tun_if, profile=${COEXIST_ACTIVE_PROFILE:-base})"
 }
 
 case "${1:-status}" in
   install)
     cmd_install
     ;;
+  reapply)
+    cmd_reapply
+    ;;
   uninstall)
     [ "$(id -u)" -eq 0 ] || { echo "[FAIL] root required: sudo $0 uninstall" >&2; exit 1; }
     bootout || { echo "[FAIL] could not unload $LABEL" >&2; exit 1; }
-    rm -f "$PLIST"
-    echo "[OK] stopped and removed $LABEL (config & logs kept in $DST_DIR)"
+    bootout_watch || echo "[WARN] could not unload $WATCH_LABEL" >&2
+    rm -f "$PLIST" "$WATCH_PLIST"
+    echo "[OK] stopped and removed $LABEL and $WATCH_LABEL (config & logs kept in $DST_DIR)"
     ;;
   status)
     if launchctl print "system/$LABEL" >/dev/null 2>&1; then
@@ -229,9 +357,15 @@ case "${1:-status}" in
     else
       echo "$LABEL is not loaded"
     fi
+    if launchctl print "system/$WATCH_LABEL" >/dev/null 2>&1; then
+      echo "$WATCH_LABEL:"
+      launchctl print "system/$WATCH_LABEL" | /usr/bin/awk '/state =|pid =|last exit code =/'
+    else
+      echo "$WATCH_LABEL is not loaded"
+    fi
     ;;
   *)
-    echo "Usage: sudo $0 install | uninstall | status" >&2
+    echo "Usage: sudo $0 install | reapply | uninstall | status" >&2
     exit 2
     ;;
 esac

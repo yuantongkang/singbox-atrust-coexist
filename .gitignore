@@ -4,6 +4,9 @@ configs/tun.json
 configs/canary.json
 configs/core-egress.json
 configs/core.json
+configs/runtime.env
+profiles/*.env
+!profiles/*.env.example
 
 # Local rule-sets, binaries, logs, caches
 rulesets/

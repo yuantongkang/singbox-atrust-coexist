@@ -92,7 +92,30 @@ Tailscale 启用 DNS 后，aTrust 可能将 PF 重定向目标更新为当前系
   - 访问未被污染的境外域名和境外直连 IP（如 `1.1.1.1`、GitHub 等）可透明穿透。
   - 访问被本地明文 DNS 污染返回假 IP 的域名（如部分 Google / OpenAI 域名）时，由于内核已把目标 IP 解析成假 IP，且 TUN 不会重写目标地址，纯无代理连接仍可能超时——这类应用仍建议走 `7890` 代理，或单独引入兼顾 aTrust 分流的本地 DNS 转发层。
 
-## 6. 实测验证环境参考
+## 6. 网络 Profile 与办公室阻断域名
+
+家庭/办公室双网络的关键不是“多写一套配置”，而是**让同一份模板随网络上下文解析出安全且正确的策略**：
+
+1. **网络上下文检测**（`render-config.py`，只读）：
+   - 默认出口网卡与网关：`route -n get default`；
+   - 是否在线 aTrust：目标 `2.0.0.0/16` 探测点（`2.0.0.1`、`198.18.0.2`、`ATRUST_PROBE_IPS`）的路由接口是 `utunN` 且不等于 Tailscale 的 `utun`（持有 `100.64.0.0/10` 地址）；
+   - IPv6：默认物理网卡持有全局 IPv6 地址，且 `route -n get -inet6 default` 也走同一网卡；
+   - 系统 DNS：`scutil --dns` 的公共 IPv4；
+   - 可选 SSID：`networksetup -getairportnetwork <default_if>`（受权限影响，非必需）。
+2. **Profile 选择**：`profiles/*.env` 内 `MATCH_*` 条件为 AND；按条件数量（specificity）取最高者，同分报错；无匹配回退 `coexist.env`（`PROFILE_REQUIRE_MATCH=1` 时直接失败）。profile 覆盖基础 env 后，`UPLINK_INTERFACE=auto`、`SYSTEM_DNS_IPS=auto`、`TUN_IPV6=auto` 按上下文解析。
+3. **为什么办公室必须用 `GEOIP_CN_MODE=route`**：
+   - `exclude` 模式把 `geoip-cn` 从 TUN 路由表排除，国内 CDN IP 根本不进入 sing-box，嗅探规则无法触发；抖音/游戏域名解析到国内 IP 时只能直连撞上办公室网关的 SNI/Host 阻断。
+   - `route` 模式接管全部公网流量，在**嗅探之后、geoip-cn 规则之前**放 `BLOCKED_DOMAINS` → `existing-core`，被阻断域名优先走代理；其余 `geoip-cn` 流量经 `uplink`（绑定物理网卡）直连。不能用不绑网卡的 `native`：在 route 模式下 `0.0.0.0/0` 路由在 TUN，`native` 会把直连流量再次送回 TUN 形成环回。
+   - `validate_tun_config` 强制这些不变量：域名规则必须在 sniff 之后、阻断规则必须在 `geoip-cn` 路由之前、`geoip-cn` 路由只能到 `uplink`、有阻断规则时禁止把 `geoip-cn` 放进 `route_exclude_address_set`、有 IPv6 路由必须有 IPv6 地址且保留 Tailscale ULA 排除。
+4. **核心侧为什么也要 sniff**：sing-box 1.14 的 `action: sniff` 只填充 `metadata.Domain` 供路由匹配，不改写目标地址；TUN 经 SOCKS5 把连接交给 `existing-core` 时，核心收到的是目标 IP。核心 `route.rules` 前置 `sniff` 后才能用 `domain_suffix` 命中 `rulesets/blocked-domains.json` 并选到可绕开办公室网关的代理出口。家庭 profile 会把该规则集写成空 `rules: []`，因此核心侧只需合并一次。
+5. **切网执行与安全**：
+   - `apply-profile.sh auto` 先渲染到临时目录并跑 `--check-only` + `sing-box check`，通过后才替换 `configs/tun.json`、`configs/runtime.env`、`rulesets/*`；若运行中的 trial TUN 或 LaunchDaemon 重启失败，则恢复旧文件并重启旧配置。
+   - `watch-network.sh` 轮询 `render-config.py --fingerprint`（对 profile、网络上下文、解析后有效 env 做 SHA-256）；只有新指纹连续 `--stable` 次稳定才触发切换，网络瞬态/渲染失败只记日志，不带着半成品切换。
+   - `trial-tun.sh start` / `install-tun.sh install|reapply` / `verify-tun.sh` 用 `runtime_freshness` 校验 `configs/runtime.env` 的指纹；网络已变但 profile 未重渲染时 fail-closed，避免办公室网络误用家庭 `exclude` 快路径。
+   - 脚本侧读取配置的优先级为：显式环境变量 > `configs/runtime.env` > `coexist.env`。
+6. **边界**：本策略解决 SNI/Host 类域名阻断，且只能匹配可嗅探出域名的流量（TLS SNI / HTTP Host / QUIC SNI）；不带域名的自定义 UDP 游戏协议需在核心按 IP/端口处理。办公室 DNS 级拦截对不读系统代理的 TUN 透明应用仍需额外的按域名本地 DNS/fake-ip 方案（与 aTrust split-DNS 隔离），当前未内置。核心侧 `bind_interface` 仍由用户核心生成器随物理网卡切换同步。
+
+## 7. 实测验证环境参考
 
 - 平台：macOS (Apple Silicon `darwin/arm64`)
 - sing-box：`v1.14.4` / `v1.14.8`（编译带 `with_gvisor`）

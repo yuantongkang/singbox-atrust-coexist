@@ -9,7 +9,7 @@ set -euo pipefail
 
 # shellcheck source=common.sh
 source "$(cd -- "$(dirname -- "$0")" && pwd -P)/common.sh"
-load_coexist_env
+load_active_env
 
 BIN="$(resolve_repo_path "${SINGBOX_BIN:-/opt/homebrew/bin/sing-box}")"
 CONF="$(resolve_repo_path "${TUN_CONFIG:-./configs/tun.json}")"
@@ -123,6 +123,14 @@ cmd_start() {
     exit 1
   fi
   "$BIN" check -c "$CONF"
+
+  local freshness
+  freshness="$(runtime_freshness || true)"
+  if [ "$freshness" = "stale" ] || [ "$freshness" = "error" ]; then
+    echo "[FAIL] 当前网络与已渲染的 profile 不一致（runtime state freshness=${freshness:-unknown}）。" >&2
+    echo "[HINT] 先运行 ./scripts/apply-profile.sh auto，再启动/重启 TUN。" >&2
+    exit 1
+  fi
 
   local uplink_if core_addr CORE_HOST CORE_PORT existing_tun
   uplink_if="$(config_uplink_interface "$CONF")" || {
@@ -343,8 +351,22 @@ for peer in (data.get("Peer") or {}).values():
     [[ "$code" == 2* || "$code" == 3* ]] || rollback_and_fail "corporate URL $url returned HTTP $code"
   done
 
+  # 8. Office-blocked domains must be reachable through the upstream core proxy path.
+  local blocked_code="skip" blocked_proxy="http://${CORE_HOST}:${CORE_PORT}"
+  local blocked_count=0 _blocked_domain
+  for _blocked_domain in ${BLOCKED_DOMAINS:-}; do
+    blocked_count=$((blocked_count + 1))
+  done
+  for url in ${BLOCKED_HTTP_URLS:-}; do
+    blocked_code="$(run_as_user /usr/bin/curl -q --noproxy '' --proxy "$blocked_proxy" --connect-timeout 5 --max-time 12 -sS -o /dev/null -w '%{http_code}' "$url" || echo 000)"
+    [[ "$blocked_code" == 2* || "$blocked_code" == 3* ]] || rollback_and_fail "blocked-domain probe via core $url returned HTTP $blocked_code（检查核心是否已合并 blocked-domains 规则并走可用代理出口）"
+  done
+
   STARTUP_COMPLETE=1
   printf '[OK] sing-box TUN trial started (pid=%s, iface=%s)\n' "$tun_pid" "$tun_if"
+  printf '[PROFILE] active=%s geoip=%s blocked_domains=%d blocked_probe=%s\n' \
+    "${COEXIST_ACTIVE_PROFILE:-base}" "${GEOIP_CN_MODE:-exclude}" \
+    "$blocked_count" "$blocked_code"
   printf '[ROUTES] default=%s primary=%s 1.1.1.1=%s aTrust=%s dns_if=%s zerotier=%d\n' \
     "$cur_def" "$cur_pri" "$pub_if" "${atrust_if:-offline}" "$default_if" "${#zt_targets[@]}"
   printf '[TAILSCALE] iface=%s peer=%s exit=%s\n' \
