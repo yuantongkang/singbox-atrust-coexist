@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { findConfigPath, loadConfigFile, resolveConfiguredPath, resolveEffectiveConfig } from "./config.ts";
-import { getCoreStatus, reloadCore, switchCoreOutbound } from "./core.ts";
+import { getCoreStatus, readClashApiSecret, reloadCore, switchCoreOutbound } from "./core.ts";
 import { runDoctor } from "./doctor.ts";
 import { detectNetworkContext } from "./network.ts";
 import { disableSystemProxy, enableSystemProxy, getProxyStatus, runProxyGuard } from "./proxy.ts";
@@ -20,7 +20,7 @@ interface ParsedArgs {
 function parseArgs(argv: string[]): ParsedArgs {
   const positionals: string[] = [];
   const flags = new Map<string, string | boolean>();
-  const valueFlags = new Set(["--config", "-c", "--profile", "-p", "--interval", "--stable", "--cli-bin"]);
+  const valueFlags = new Set(["--config", "-c", "--profile", "-p", "--interval", "--stable", "--cli-bin", "--lines"]);
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -319,10 +319,76 @@ function main(): number {
       else process.stdout.write(`[OK] ${res.detail}\n`);
       return 0;
     }
+    if (sub === "api") {
+      const st = getCoreStatus(effective);
+      const out = {
+        url: effective.config.core.clash_api_url,
+        secret: readClashApiSecret(effective),
+        selector_group: effective.config.core.selector_group,
+        ipv6_group: effective.config.core.ipv6_group,
+        ipv4_group: effective.config.core.ipv4_group,
+        healthy: st.healthy,
+      };
+      printJson(out);
+      return 0;
+    }
     const st = getCoreStatus(effective);
     if (asJson) printJson(st);
     else process.stdout.write(`healthy=${st.healthy} version=${st.version || "none"} pid=${st.pid ?? "none"} group=${st.selector_group || "none"} current=${st.current_outbound || "none"}\n`);
     return st.healthy ? 0 : 1;
+  }
+
+  if (cmd === "logs") {
+    const { effective } = loadEffective(configPath, { overrideProfile, probeIpv6: false });
+    const source = sub || "tun";
+    const linesCount = Math.max(10, Math.min(500, Number(flagString(flags, "--lines") ?? "120") || 120));
+    const tunStateDir = resolveConfiguredPath(effective.config.paths.tun_state_dir, effective.config_dir);
+    let logPath = path.join(tunStateDir, "singbox-tun.log");
+    if (source === "tun" && !fs.existsSync(logPath) && fs.existsSync("/var/run/singbox-tun-trial/singbox-tun.log")) {
+      logPath = "/var/run/singbox-tun-trial/singbox-tun.log";
+    } else if (source === "core") {
+      logPath = resolveConfiguredPath(effective.config.paths.core_log, effective.config_dir);
+    } else if (source === "watch") {
+      logPath = "/Library/Application Support/sing-box-coexist/watch.log";
+      if (!fs.existsSync(logPath) && fs.existsSync("/Library/Application Support/sing-box-tun/watch-network.log")) {
+        logPath = "/Library/Application Support/sing-box-tun/watch-network.log";
+      }
+    }
+    let lines: string[] = [];
+    if (fs.existsSync(logPath)) {
+      const stat = fs.statSync(logPath);
+      const maxRead = 256 * 1024;
+      let text = "";
+      if (stat.size > maxRead) {
+        const fd = fs.openSync(logPath, "r");
+        try {
+          const buf = Buffer.alloc(maxRead);
+          fs.readSync(fd, buf, 0, maxRead, stat.size - maxRead);
+          text = buf.toString("utf8");
+        } finally {
+          fs.closeSync(fd);
+        }
+      } else {
+        text = fs.readFileSync(logPath, "utf8");
+      }
+      lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0).slice(-linesCount);
+    }
+    if (asJson) printJson({ source, path: logPath, lines });
+    else process.stdout.write(lines.join("\n") + (lines.length ? "\n" : ""));
+    return 0;
+  }
+
+  if (cmd === "blocked") {
+    const { effective } = loadEffective(configPath, { overrideProfile, probeIpv6: false });
+    const out = {
+      profile: effective.profile,
+      geoip_cn_mode: effective.resolved.geoip_cn_mode,
+      domains: effective.resolved.blocked_domains,
+      probes: effective.config.probes.blocked_http_urls,
+    };
+    if (asJson) printJson(out);
+    else process.stdout.write(out.domains.join("\n") + (out.domains.length ? "\n" : ""));
+    return 0;
   }
 
   if (cmd === "proxy") {

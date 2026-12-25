@@ -7,6 +7,9 @@
   "capabilities": {
     "application": true,
     "windows": true,
+    "network": {
+      "hosts": ["127.0.0.1", "localhost"]
+    },
     "process": {
       "execute": [
         "singbox-coexist",

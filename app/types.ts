@@ -1,3 +1,12 @@
+export type NavTab =
+  | "overview"
+  | "proxies"
+  | "connections"
+  | "rules"
+  | "coexistence"
+  | "logs"
+  | "settings";
+
 export interface NetworkContextView {
   default_interface: string;
   primary_interface: string;
@@ -98,11 +107,76 @@ export interface DoctorReportView {
   checks: CheckItemView[];
 }
 
-export interface CoexistBridge {
-  getStatus(): Promise<StatusSnapshotView>;
-  runDoctor(): Promise<DoctorReportView>;
-  applyProfile(profile: string, privileged?: boolean): Promise<string>;
-  toggleProxy(enable: boolean): Promise<string>;
-  switchCoreGroup(mode: "auto" | "ipv6" | "ipv4"): Promise<string>;
-  toggleTun(start: boolean): Promise<string>;
+export interface CoreApiInfo {
+  url: string;
+  secret: string;
+  selector_group: string;
+  ipv6_group: string;
+  ipv4_group: string;
+  healthy: boolean;
+}
+
+export interface ClashProxyItem {
+  name: string;
+  type: string;
+  now?: string;
+  all?: string[];
+  udp?: boolean;
+  history?: Array<{ time: string; delay: number }>;
+}
+
+export interface ClashProxiesResponse {
+  proxies: Record<string, ClashProxyItem>;
+}
+
+export interface ClashConnectionItem {
+  id: string;
+  upload: number;
+  download: number;
+  start: string;
+  chains: string[];
+  rule: string;
+  rulePayload: string;
+  metadata: {
+    network: string;
+    type?: string;
+    sourceIP: string;
+    sourcePort: string;
+    destinationIP: string;
+    destinationPort: string;
+    host: string;
+    dnsMode?: string;
+    processPath?: string;
+  };
+}
+
+export interface ClashConnectionsSnapshot {
+  downloadTotal: number;
+  uploadTotal: number;
+  connections: ClashConnectionItem[];
+}
+
+export interface ClashRuleItem {
+  type: string;
+  payload: string;
+  proxy: string;
+}
+
+export interface TrafficSample {
+  up: number;
+  down: number;
+}
+
+export interface LogEntry {
+  id: number;
+  level: "info" | "warn" | "error" | "debug";
+  text: string;
+  time: string;
+}
+
+export interface BlockedInfo {
+  profile: string;
+  geoip_cn_mode: string;
+  domains: string[];
+  probes: string[];
 }
