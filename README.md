@@ -1,6 +1,20 @@
-# singbox-atrust-coexist (v2)
+<p align="center">
+  <img src="assets/app-icon.png" width="112" height="112" alt="SingBox Coexist App Icon" />
+</p>
 
-macOS 下 **sing-box TUN（1.14+）+ 7890 核心 + 系统代理守卫** 与 **深信服 aTrust / Tailscale / ZeroTier** 的一体化共存控制面。
+<h1 align="center">singbox-atrust-coexist</h1>
+
+<p align="center">
+  macOS 下 <strong>sing-box TUN（1.14+）+ 7890 核心 + 系统代理守卫</strong> 与 <strong>深信服 aTrust / Tailscale / ZeroTier</strong> 的一体化共存控制面与原生桌面端
+</p>
+
+<p align="center">
+  <a href="https://github.com/yuantongkang/singbox-atrust-coexist/actions/workflows/ci.yml"><img src="https://github.com/yuantongkang/singbox-atrust-coexist/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-38bdf8?style=flat-square" alt="macOS Linux Windows" />
+  <img src="https://img.shields.io/badge/backend-tsn%20AOT%20Native-10b981?style=flat-square" alt="tsn native" />
+  <img src="https://img.shields.io/badge/desktop%20ui-Native%20Shell%20TSX-0d9488?style=flat-square" alt="nsh tsx" />
+  <img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT" />
+</p>
 
 基于 **[tsn](https://tsn.build/)**（TypeScript 原生 AOT 单二进制 CLI & 守护进程）与 **[Native Shell (nsh)](https://nsh.dev/)**（TSX 模式原生 macOS 桌面窗口 / 菜单栏托盘 / TUI），配置收口为单一声明式 `coexist.yaml`。
 

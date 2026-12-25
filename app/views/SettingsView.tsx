@@ -37,16 +37,19 @@ export function SettingsView(props: SettingsViewProps) {
               <View class="flex-row items-center gap-1.5">
                 <ActionBtn
                   label="跟随系统"
+                  icon="monitor"
                   variant={props.themePref() === "system" ? "primary" : "secondary"}
                   onPress={() => props.onChangeTheme("system")}
                 />
                 <ActionBtn
                   label="浅色"
+                  icon="sun"
                   variant={props.themePref() === "light" ? "primary" : "secondary"}
                   onPress={() => props.onChangeTheme("light")}
                 />
                 <ActionBtn
                   label="深色"
+                  icon="moon"
                   variant={props.themePref() === "dark" ? "primary" : "secondary"}
                   onPress={() => props.onChangeTheme("dark")}
                 />

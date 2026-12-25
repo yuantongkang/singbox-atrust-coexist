@@ -37,6 +37,7 @@ export function CoexistenceView(props: CoexistenceViewProps) {
           </View>
           <ActionBtn
             label={props.busy() ? "体检中..." : "运行全链路体检 (Doctor)"}
+            icon="coexistence"
             variant="primary"
             disabled={props.busy()}
             onPress={() => props.onRunDoctor()}

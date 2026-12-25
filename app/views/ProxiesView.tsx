@@ -161,14 +161,15 @@ export function ProxiesView(props: ProxiesViewProps) {
               onPress={() => sortByDelay.update((v) => !v)}
             />
             <ActionBtn
-              label={props.testingGroup() ? "测速中..." : "⚡ 整组测速"}
+              label={props.testingGroup() ? "测速中..." : "整组测速"}
+              icon="bolt"
               variant="primary"
               disabled={props.testingGroup() || !activeGroupName()}
               onPress={() => {
                 if (activeGroupName()) props.onTestGroup(activeGroupName());
               }}
             />
-            <ActionBtn label="刷新" variant="secondary" disabled={props.loading()} onPress={() => props.onRefresh()} />
+            <ActionBtn label="刷新" icon="refresh" variant="secondary" disabled={props.loading()} onPress={() => props.onRefresh()} />
           </View>
         </View>
       </View>

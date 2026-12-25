@@ -56,7 +56,7 @@ export function RulesView(props: RulesViewProps) {
             placeholder={mode() === "rules" ? "搜索规则 / 域名 / 出站..." : "搜索阻断域名..."}
             class="w-56 rounded-lg border border-border bg-background px-2.5 py-1 text-xs text-foreground"
           />
-          <ActionBtn label="刷新" variant="secondary" onPress={() => props.onRefresh()} />
+          <ActionBtn label="刷新" icon="refresh" variant="secondary" onPress={() => props.onRefresh()} />
         </View>
       </View>
 

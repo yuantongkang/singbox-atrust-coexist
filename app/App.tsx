@@ -1,4 +1,4 @@
-import { cleanup, computed, effect, keymap, mount, setColorScheme, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, Image, keymap, mount, setColorScheme, signal, Text, View } from "nsh";
 import { Application, isAvailable as desktopAvailable, Menu, Tray, Window } from "nsh/desktop";
 import {
   applyProfile,
@@ -21,6 +21,7 @@ import {
   toggleProxy,
   toggleTun,
 } from "./bridge";
+import { APP_ICON, Icon, TRAY_ICON } from "./components/Icon";
 import { Pill, StatusDot, TrafficSparkline } from "./components/Primitives";
 import { classifyLogLevel, formatBytes, formatRate, formatRateCompact, stripAnsi } from "./format";
 import type {
@@ -492,6 +493,7 @@ export function AppShell() {
     const titleLabel = snap ? `${snap.profile.active}${rateStr}` : "Coexist";
 
     Tray.set({
+      icon: TRAY_ICON,
       tooltip: snap
         ? `SingBox Coexist · ${snap.profile.active} · ${snap.core.current_outbound || "core"}`
         : "SingBox Coexist",
@@ -570,24 +572,27 @@ export function AppShell() {
           <View desktop={{ windowDrag: true }} class="h-[42px] px-4 justify-center" />
 
           {/* Brand & Active Profile Summary */}
-          <View class="px-4 pb-3 gap-1">
-            <View class="flex-row items-center justify-between">
-              <Text class="text-[13px] font-semibold text-foreground">SingBox Coexist</Text>
-              <StatusDot
-                tone={
-                  !status()
-                    ? "muted"
-                    : status()!.tun.running && status()!.core.healthy
-                      ? "ok"
-                      : "warn"
-                }
-              />
+          <View class="px-3 pb-3.5 flex-row items-center gap-2">
+            <Image src={APP_ICON} style={{ width: 34, height: 34 }} />
+            <View class="flex-1 gap-0.5">
+              <View class="flex-row items-center justify-between">
+                <Text class="text-[13px] font-semibold text-foreground">SingBox Coexist</Text>
+                <StatusDot
+                  tone={
+                    !status()
+                      ? "muted"
+                      : status()!.tun.running && status()!.core.healthy
+                        ? "ok"
+                        : "warn"
+                  }
+                />
+              </View>
+              <Text class="text-[11px] text-muted-foreground truncate">
+                {status()
+                  ? `${status()!.profile.active} · ${status()!.tun.interface || "TUN off"} · ${status()!.network.default_interface || "-"}`
+                  : "连接本机控制面..."}
+              </Text>
             </View>
-            <Text class="text-[11px] text-muted-foreground truncate">
-              {status()
-                ? `${status()!.profile.active} · ${status()!.tun.interface || "TUN off"} · ${status()!.network.default_interface || "-"}`
-                : "连接本机控制面..."}
-            </Text>
           </View>
 
           {/* Navigation List */}
@@ -607,16 +612,12 @@ export function AppShell() {
                       if (next === "rules") void refreshRulesAndBlocked();
                       if (next === "logs") void refreshLogs();
                     }}
-                    class={`flex-row items-center justify-between rounded-lg px-3 py-2 ${
+                    class={`flex-row items-center justify-between rounded-lg px-2.5 py-2 ${
                       isSelected() ? "bg-primary/12" : "hover:bg-muted/60"
                     }`}
                   >
-                    <View class="flex-row items-center gap-2">
-                      <View
-                        class={`h-3.5 w-1 rounded-full ${
-                          isSelected() ? "bg-primary" : "bg-transparent"
-                        }`}
-                      />
+                    <View class="flex-row items-center gap-2.5">
+                      <Icon name={item().id} size={15} tone={isSelected() ? "primary" : "muted"} />
                       <Text
                         class={`text-xs font-medium ${
                           isSelected() ? "text-primary font-semibold" : "text-foreground"

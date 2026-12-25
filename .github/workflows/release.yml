@@ -1,0 +1,126 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v2.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  TSN_NO_TELEMETRY: "1"
+
+jobs:
+  build-cli:
+    name: Release CLI (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            label: darwin-arm64
+          - os: ubuntu-latest
+            label: linux-x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tsn compiler
+        shell: bash
+        run: |
+          curl -fsSL https://tsn.build/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build & archive CLI binary
+        shell: bash
+        run: |
+          tsn check src/cli.ts
+          mkdir -p dist release-assets
+          tsn build --release --strip src/cli.ts -o dist/singbox-coexist
+          tar -czf "release-assets/singbox-coexist-cli-${{ matrix.label }}.tar.gz" -C dist singbox-coexist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-cli-${{ matrix.label }}
+          path: release-assets/*
+
+  build-desktop:
+    name: Release Desktop App (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: macos
+            label: macos-arm64
+          - os: ubuntu-latest
+            target: linux
+            label: linux-x86_64
+          - os: windows-latest
+            target: windows
+            label: windows-x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Native Shell (nsh)
+        uses: native-shell/setup-nsh@v1
+        with:
+          version: "stable"
+
+      - name: Verify and package desktop app
+        run: |
+          nsh check .
+          nsh test .
+          nsh package . --target ${{ matrix.target }} -o dist-ui/${{ matrix.target }}
+
+      - name: Archive desktop bundle (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          tar -czf "release-assets/singbox-coexist-app-${{ matrix.label }}.tar.gz" -C "dist-ui/${{ matrix.target }}" .
+
+      - name: Archive desktop bundle (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Compress-Archive -Path "dist-ui/${{ matrix.target }}/*" -DestinationPath "release-assets/singbox-coexist-app-${{ matrix.label }}.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-app-${{ matrix.label }}
+          path: release-assets/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-cli, build-desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd all-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: all-assets/*

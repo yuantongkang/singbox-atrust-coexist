@@ -149,8 +149,8 @@ export function OverviewView(props: OverviewViewProps) {
             </View>
 
             <View class="flex-row items-center gap-2">
-              <ActionBtn label="选择节点 →" variant="ghost" onPress={() => props.onNavigate("proxies")} />
-              <ActionBtn label="全链路体检" variant="secondary" onPress={() => props.onRunDoctor()} disabled={props.busy()} />
+              <ActionBtn label="选择节点" icon="proxies" variant="ghost" onPress={() => props.onNavigate("proxies")} />
+              <ActionBtn label="全链路体检" icon="coexistence" variant="secondary" onPress={() => props.onRunDoctor()} disabled={props.busy()} />
             </View>
           </View>
         </View>

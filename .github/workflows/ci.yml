@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TSN_NO_TELEMETRY: "1"
+
+jobs:
+  unit-tests:
+    name: Node Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Run cross-platform TypeScript unit tests
+        run: node --test tests/*.test.ts
+
+  tsn-native:
+    name: tsn Native CLI (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            label: darwin-arm64
+          - os: ubuntu-latest
+            label: linux-x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install tsn compiler
+        shell: bash
+        run: |
+          curl -fsSL https://tsn.build/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Typecheck & compile stripped native binary
+        shell: bash
+        run: |
+          tsn --version
+          tsn check src/cli.ts
+          mkdir -p dist
+          tsn build --release --strip src/cli.ts -o dist/singbox-coexist
+          ls -lh dist/singbox-coexist
+          ./dist/singbox-coexist --help
+
+      - name: Verify Node vs tsn native binary parity
+        shell: bash
+        env:
+          REQUIRE_NATIVE_PARITY: "1"
+        run: node --test tests/*.test.ts
+
+      - name: Upload native CLI binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: singbox-coexist-cli-${{ matrix.label }}
+          path: dist/singbox-coexist
+          retention-days: 14
+
+  nsh-desktop:
+    name: NSH Desktop App (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: macos
+          - os: ubuntu-latest
+            target: linux
+          - os: windows-latest
+            target: windows
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Native Shell (nsh)
+        uses: native-shell/setup-nsh@v1
+        with:
+          version: "stable"
+
+      - name: Typecheck, test, and build NSH TSX app
+        run: |
+          nsh --version
+          nsh check .
+          nsh test .
+          nsh build .
+
+      - name: Package native desktop app (${{ matrix.target }})
+        run: nsh package . --target ${{ matrix.target }} -o dist-ui/${{ matrix.target }}
+
+      - name: Upload packaged desktop app
+        uses: actions/upload-artifact@v4
+        with:
+          name: singbox-coexist-app-${{ matrix.target }}
+          path: dist-ui/${{ matrix.target }}
+          retention-days: 14

@@ -11,6 +11,8 @@ configs/state.json
 rulesets/
 state/
 dist/
+dist-ui/
+release-assets/
 .nsh/
 node_modules/
 __pycache__/

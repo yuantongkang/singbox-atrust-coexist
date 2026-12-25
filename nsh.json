@@ -3,6 +3,7 @@
   "id": "io.github.singbox.coexist",
   "version": "2.0.0",
   "build": 1,
+  "icon": "assets/app-icon.png",
   "entry": "app/App.tsx",
   "capabilities": {
     "application": true,

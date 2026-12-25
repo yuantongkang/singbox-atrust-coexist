@@ -63,7 +63,7 @@ export function LogsView(props: LogsViewProps) {
               levelFilter.set(order[(idx + 1) % order.length]);
             }}
           />
-          <ActionBtn label="刷新" variant="secondary" onPress={() => props.onRefresh()} />
+          <ActionBtn label="刷新" icon="refresh" variant="secondary" onPress={() => props.onRefresh()} />
           <ActionBtn label="清空" variant="ghost" onPress={() => props.onClear()} />
         </View>
       </View>

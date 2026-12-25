@@ -1,6 +1,7 @@
 import { Canvas, Text, View } from "nsh";
 import { Switch } from "nsh/base";
 import type { TrafficSample } from "../types";
+import { Icon, type IconName, type IconTone } from "./Icon";
 
 export function StatusDot(props: { tone: "ok" | "warn" | "err" | "muted" }) {
   const cls = () => {
@@ -41,25 +42,28 @@ export function ActionBtn(props: {
   label: string;
   onPress: () => void;
   variant?: "primary" | "secondary" | "ghost" | "danger";
+  icon?: IconName;
   disabled?: boolean;
 }) {
   const cls = () => {
-    if (props.disabled) return { box: "bg-muted/60 opacity-50", txt: "text-muted-foreground" };
+    if (props.disabled) return { box: "bg-muted/60 opacity-50", txt: "text-muted-foreground", iconTone: "muted" as IconTone };
     if (props.variant === "primary") {
-      return { box: "bg-primary active:bg-primary/85", txt: "text-primary-foreground" };
+      return { box: "bg-primary active:bg-primary/85", txt: "text-primary-foreground", iconTone: "inverse" as IconTone };
     }
     if (props.variant === "danger") {
       return {
         box: "bg-rose-500/12 border border-rose-500/35 active:bg-rose-500/20",
         txt: "text-rose-600 dark:text-rose-400",
+        iconTone: "err" as IconTone,
       };
     }
     if (props.variant === "ghost") {
-      return { box: "bg-transparent hover:bg-muted/70 active:bg-muted", txt: "text-foreground" };
+      return { box: "bg-transparent hover:bg-muted/70 active:bg-muted", txt: "text-foreground", iconTone: "muted" as IconTone };
     }
     return {
       box: "bg-card border border-border hover:bg-muted/50 active:bg-muted",
       txt: "text-foreground",
+      iconTone: "default" as IconTone,
     };
   };
   return (
@@ -68,8 +72,11 @@ export function ActionBtn(props: {
       onPress={() => {
         if (!props.disabled) props.onPress();
       }}
-      class={`rounded-lg px-3 py-1.5 ${cls().box}`}
+      class={`flex-row items-center gap-1.5 rounded-lg px-3 py-1.5 ${cls().box}`}
     >
+      <If when={props.icon !== undefined}>
+        <Icon name={props.icon!} size={13} tone={cls().iconTone} />
+      </If>
       <Text class={`text-xs font-medium ${cls().txt}`}>{props.label}</Text>
     </View>
   );
