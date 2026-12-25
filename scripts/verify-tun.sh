@@ -63,7 +63,7 @@ section "Process & TUN Interface"
 if launchctl print "system/$LABEL" 2>/dev/null | grep -q 'state = running'; then
   pid="$(launchctl print "system/$LABEL" 2>/dev/null | awk '/pid =/{print $3; exit}')"
   ok "LaunchDaemon $LABEL running (pid $pid)"
-elif [ -f "$TRIAL_PID_FILE" ] && kill -0 "$(cat "$TRIAL_PID_FILE" 2>/dev/null)" 2>/dev/null; then
+elif [ -f "$TRIAL_PID_FILE" ] && pid_alive "$(cat "$TRIAL_PID_FILE" 2>/dev/null)"; then
   trial_pid="$(cat "$TRIAL_PID_FILE" 2>/dev/null)"
   if pid_matches_tun "$trial_pid" "$BIN" "$CONF"; then
     ok "trial TUN running (pid $trial_pid)"

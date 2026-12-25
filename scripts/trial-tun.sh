@@ -395,7 +395,7 @@ cmd_stop() {
 cmd_status() {
   local pid="" alive="no" tun_if
   [ -f "$PID_FILE" ] && pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-  if [ -n "$pid" ] && pid_matches_tun "$pid" "$BIN" "$CONF" && kill -0 "$pid" 2>/dev/null; then
+  if [ -n "$pid" ] && pid_matches_tun "$pid" "$BIN" "$CONF" && pid_alive "$pid"; then
     alive="yes"
   elif [ -n "$pid" ]; then
     alive="stale"

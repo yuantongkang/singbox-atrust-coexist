@@ -129,6 +129,7 @@ resolver #2
                     [
                         'UPLINK_INTERFACE="en0"',
                         'CORE_PORT="7890"',
+                        'COEXIST_PROFILE="base"',
                         'SYSTEM_DNS_IPS="223.5.5.5 119.29.29.29"',
                         'CORP_DOMAINS="corp.example.com"',
                         'CORP_PUBLIC_CIDRS="203.0.113.0/24"',
@@ -185,6 +186,7 @@ resolver #2
                         f'TUN_CONFIG="{tun_out}" # rendered TUN file',
                         f"CANARY_CONFIG='{canary_out}'",
                         f'GEOIP_CN_PATH="{geoip_rel}"',
+                        'COEXIST_PROFILE="base"',
                         'UPLINK_INTERFACE="en7" # active NIC',
                         'SYSTEM_DNS_IPS="223.5.5.5 119.29.29.29"',
                     ]
@@ -212,6 +214,7 @@ resolver #2
                 "\n".join(
                     [
                         f'TUN_CONFIG="{tmp_path / "tun.json"}"',
+                        'COEXIST_PROFILE="base"',
                         'GEOIP_CN_PATH="missing-geoip-cn.srs"',
                     ]
                 )
@@ -854,6 +857,21 @@ class RepoHygieneTests(unittest.TestCase):
                 result = subprocess.run(command, input=sample, capture_output=True, text=True, check=True)
                 self.assertEqual(result.stdout.strip(), preferred_dns)
 
+    def test_pid_alive_matches_live_and_dead_processes(self):
+        result = self.run_common_bash(
+            'source "$1"; pid_alive "$$" && printf alive; '
+            'if pid_alive 999999; then printf bad; else printf dead; fi'
+        )
+        self.assertEqual(result.stdout.strip(), "alivedead")
+
+    def test_resolve_repo_path_expands_tilde_and_relative_paths(self):
+        result = self.run_common_bash(
+            'source "$1"; resolve_repo_path "~/.config/test" ; resolve_repo_path "./configs/tun.json"'
+        )
+        lines = result.stdout.strip().splitlines()
+        self.assertEqual(lines[0], f"{os.environ['HOME']}/.config/test")
+        self.assertEqual(lines[1], str(REPO_ROOT / "configs" / "tun.json"))
+
     def test_runtime_env_loader_overlays_base_env(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -903,13 +921,30 @@ class RepoHygieneTests(unittest.TestCase):
 
     def test_no_hardcoded_macos_user_home_paths(self):
         pattern = re.compile(r"/Users/[A-Za-z0-9._-]+/")
+        local_generated = {
+            "coexist.env",
+            "configs/tun.json",
+            "configs/canary.json",
+            "configs/core-egress.json",
+            "configs/core.json",
+            "configs/runtime.env",
+        }
         for path in REPO_ROOT.rglob("*"):
-            if not path.is_file() or ".git" in path.parts or "__pycache__" in path.parts:
+            if not path.is_file():
+                continue
+            rel = path.relative_to(REPO_ROOT)
+            if (
+                ".git" in rel.parts
+                or "__pycache__" in rel.parts
+                or rel.parts[0] == "rulesets"
+                or rel.as_posix() in local_generated
+                or (rel.parts[0] == "profiles" and len(rel.parts) == 2 and rel.name.endswith(".env"))
+            ):
                 continue
             text = path.read_text("utf-8", errors="ignore")
             self.assertIsNone(
                 pattern.search(text),
-                f"hardcoded /Users/<name>/ path found in {path.relative_to(REPO_ROOT)}",
+                f"hardcoded /Users/<name>/ path found in {rel}",
             )
 
 

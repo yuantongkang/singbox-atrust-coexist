@@ -120,7 +120,7 @@ DAEMON_LABEL="${LAUNCHD_LABEL:-com.singbox.tun}"
 MODE="none"
 if [ -f "$TRIAL_PID_FILE" ]; then
   trial_pid="$(cat "$TRIAL_PID_FILE" 2>/dev/null || true)"
-  if [ -n "$trial_pid" ] && pid_matches_tun "$trial_pid" "$BIN" "$CONF" && kill -0 "$trial_pid" 2>/dev/null; then
+  if [ -n "$trial_pid" ] && pid_matches_tun "$trial_pid" "$BIN" "$CONF" && pid_alive "$trial_pid"; then
     MODE="trial"
   fi
 fi

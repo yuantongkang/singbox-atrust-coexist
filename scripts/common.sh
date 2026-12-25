@@ -109,13 +109,21 @@ resolve_repo_path() {
   local p="$1"
   case "$p" in
     /*) printf '%s\n' "$p" ;;
-    "~"/*) printf '%s/%s\n' "$HOME" "${p#~/}" ;;
+    "~"/*) printf '%s%s\n' "$HOME" "${p#\~}" ;;
     *) printf '%s/%s\n' "$REPO_ROOT" "${p#./}" ;;
   esac
 }
 
 interface_exists() {
   [ -n "${1:-}" ] && /sbin/ifconfig "$1" >/dev/null 2>&1
+}
+
+# Liveness check that works for root-owned processes when called by a normal user
+# (`kill -0` returns EPERM for non-root even when the process exists).
+pid_alive() {
+  local pid="${1:-}"
+  [ -n "$pid" ] || return 1
+  /bin/ps -p "$pid" >/dev/null 2>&1
 }
 
 core_listening() {
