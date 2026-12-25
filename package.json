@@ -1,0 +1,18 @@
+{
+  "name": "singbox-atrust-coexist",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Unified macOS control plane (tsn native CLI/daemon + nsh TSX desktop UI) for sing-box TUN, core proxy, aTrust, Tailscale, and ZeroTier coexistence.",
+  "scripts": {
+    "check": "TSN_NO_TELEMETRY=1 tsn check src/cli.ts",
+    "build": "TSN_NO_TELEMETRY=1 tsn build src/cli.ts -o dist/singbox-coexist",
+    "build:release": "TSN_NO_TELEMETRY=1 tsn build --release --strip src/cli.ts -o dist/singbox-coexist",
+    "test": "node --test tests/*.test.ts",
+    "ui:check": "nsh check .",
+    "ui:test": "nsh test .",
+    "ui:run": "nsh run .",
+    "ui:tui": "nsh run . --target tui",
+    "ui:package": "nsh package . --target macos"
+  }
+}

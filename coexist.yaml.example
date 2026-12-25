@@ -1,0 +1,154 @@
+# singbox-atrust-coexist v2 declarative configuration (copy to coexist.yaml; gitignored)
+# Never commit personal subscriptions, proxy credentials, or private corporate hosts.
+version: 2
+
+singbox:
+  # TUN binary (sing-box 1.14+ built with with_gvisor)
+  tun_bin: /opt/homebrew/bin/sing-box
+  # Existing user-space proxy core binary (7890 mixed + 9090 Clash API)
+  core_bin: /opt/homebrew/bin/sing-box
+  # Optional local SagerNet geoip-cn.srs for zero-latency offline startup (empty = remote)
+  geoip_cn_path: ""
+
+paths:
+  tun_config: ./configs/tun.json
+  canary_config: ./configs/canary.json
+  state_file: ./state/runtime.json
+  blocked_ruleset: ./rulesets/blocked-domains.json
+  core_blocked_snippet: ./rulesets/core-blocked-snippet.json
+  core_egress_sidecar: ./configs/core-egress.json
+  core_config: ~/.config/sing-box/config.json
+  core_log: ~/.config/sing-box/sing-box.log
+  tun_state_dir: /var/run/singbox-coexist
+
+# Base TUN settings (also acts as fallback profile when no profile matches)
+tun:
+  uplink: auto
+  ipv4: 172.31.255.1/30
+  ipv6: auto
+  # exclude = fast kernel bypass for CN IPs (home); route = sniff & bypass blocked domains (office)
+  geoip_cn_mode: exclude
+  stack: gvisor
+  mtu: 9000
+  udp_timeout: 1m
+  udp_nat_max: 512
+  system_dns: auto
+  corp_domains:
+    - corp.example.com
+  corp_public_cidrs: []
+  extra_process_names: []
+  tailscale_ipv6_excludes: []
+  blocked_domains: []
+  core_blocked_outbound: proxy
+
+# Existing 7890 user-space sing-box core integration
+core:
+  host: 127.0.0.1
+  port: 7890
+  clash_api_url: http://127.0.0.1:9090
+  # Leave empty to automatically read experimental.clash_api.secret from paths.core_config
+  clash_api_secret: ""
+  # Optional Clash API selector group auto-switching by IPv6 reachability or profile override
+  selector_group: ""
+  ipv6_group: ""
+  ipv4_group: ""
+  target_group: ""
+  auto_switch_group: false
+  launchd_label: com.singbox.core
+
+# macOS system HTTP/HTTPS proxy guard (replaces separate guard.sh / proxy.sh)
+proxy:
+  enabled: true
+  service: auto
+  bypass:
+    - localhost
+    - 127.0.0.1
+    - "*.local"
+    - 169.254/16
+    - 192.168.0.0/16
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 100.64.0.0/10
+    - 198.18.0.0/15
+    - corp.example.com
+    - "*.corp.example.com"
+  pause_file: ~/.config/sing-box/.proxy-paused
+  service_state_file: ~/.config/sing-box/.proxy-state
+  max_core_log_bytes: 8388608
+
+# Health & coexistence probes used by `tun up` gates and `doctor`
+probes:
+  atrust_ips: []
+  atrust_dns:
+    server: ""
+    domain: ""
+    expected_ip: ""
+  corp_http_urls: []
+  blocked_http_urls: []
+  zerotier_ips: []
+  tailscale_ips: []
+  tailscale_dns_name: ""
+  tailscale_dns_expected_ip: ""
+  canary_host: www.gstatic.com
+  canary_ip: 142.251.154.120
+  ipv6_probe_targets:
+    - "2606:4700:4700::1111"
+    - "2001:4860:4860::8888"
+
+# Unified daemon settings (config-diff driven TUN restart + proxy guard + core group sync)
+watch:
+  interval_sec: 15
+  stable_polls: 2
+  proxy_guard: true
+  core_group_sync: true
+  rotate_core_log: true
+
+# Optional hooks executed when uplink NIC or active profile changes
+# Receives COEXIST_UPLINK, COEXIST_PROFILE, COEXIST_CORE_EGRESS_PATH in environment.
+hooks:
+  on_uplink_change: []
+  on_profile_change: []
+
+profile:
+  mode: auto
+  require_match: false
+
+profiles:
+  - name: home
+    description: Home network — fast geoip-cn exclude + IPv6 enabled
+    match:
+      # Replace with your real home router gateway subnet
+      gateway_cidrs:
+        - 192.168.1.0/24
+    tun:
+      uplink: auto
+      ipv6: auto
+      geoip_cn_mode: exclude
+      blocked_domains: []
+    probes:
+      blocked_http_urls: []
+
+  - name: office
+    description: Office network — SNI sniff bypass for blocked domains, IPv6 TUN disabled
+    match:
+      # Replace with your real office gateway subnet(s); avoid matching aTrust which flaps during reconnect
+      gateway_cidrs:
+        - 10.200.0.0/16
+    tun:
+      uplink: auto
+      ipv6: ""
+      geoip_cn_mode: route
+      blocked_domains:
+        - douyin.com
+        - iesdouyin.com
+        - douyinpic.com
+        - douyinstatic.com
+        - douyinvod.com
+        - bilibili.com
+        - hdslb.com
+        - steampowered.com
+        - steamcommunity.com
+    probes:
+      blocked_http_urls:
+        - https://www.douyin.com/
+        - https://www.bilibili.com/

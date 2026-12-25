@@ -1,0 +1,7 @@
+{
+  "name": "SingBox Coexist",
+  "id": "io.github.singbox.coexist",
+  "version": "2.0.0",
+  "build": 1,
+  "entry": "app/App.tsx"
+}

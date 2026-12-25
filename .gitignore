@@ -1,23 +1,22 @@
-# Local environment & generated runtime configs (never commit personal settings)
+# Local configs and generated runtime files (never commit)
+coexist.yaml
 coexist.env
+profiles/*.env
 configs/tun.json
 configs/canary.json
 configs/core-egress.json
 configs/core.json
 configs/runtime.env
-profiles/*.env
-!profiles/*.env.example
-
-# Local rule-sets, binaries, logs, caches
+configs/state.json
 rulesets/
-bin/
-*.srs
+state/
+dist/
+.nsh/
+node_modules/
+__pycache__/
+*.pyc
 *.log
 *.pid
-*.db
-*.bak*
-
-# Python / macOS
-__pycache__/
-*.py[cod]
+*.bak
+*.bak-*
 .DS_Store

@@ -1,0 +1,108 @@
+export interface NetworkContextView {
+  default_interface: string;
+  primary_interface: string;
+  primary_service: string;
+  gateway: string;
+  ipv6_available: boolean;
+  ipv6_reachable: boolean;
+  system_dns: string[];
+  atrust_interface: string;
+  atrust_online: boolean;
+  tailscale_interface: string;
+  tailscale_online: boolean;
+  tailscale_exit_state: "inactive" | "active" | "unknown" | "absent";
+  tailscale_online_peers: string[];
+  zerotier_interfaces: string[];
+  ssid: string;
+}
+
+export interface TunStatusView {
+  running: boolean;
+  mode: "trial" | "daemon" | "stopped";
+  pid: number | null;
+  interface: string;
+  tun_ipv4: string;
+  config_path: string;
+  config_exists: boolean;
+  freshness: "fresh" | "config-changed" | "context-changed" | "missing" | "error";
+  recent_logs: string[];
+}
+
+export interface CoreStatusView {
+  healthy: boolean;
+  pid: number | null;
+  version: string;
+  proxy_pids: number[];
+  api_pids: number[];
+  occupied: boolean;
+  selector_group: string;
+  current_outbound: string;
+  expected_outbound: string;
+  clash_api_url: string;
+}
+
+export interface ProxyStatusView {
+  ok: boolean;
+  service: string;
+  http_ok: boolean;
+  https_ok: boolean;
+  missing_bypass: string[];
+  owned: boolean;
+  enabled: boolean;
+  pac_enabled: boolean;
+  foreign_socks: boolean;
+  paused: boolean;
+  decision: string;
+}
+
+export interface StatusSnapshotView {
+  timestamp: string;
+  config_path: string;
+  profile: {
+    active: string;
+    detected: string;
+    available: string[];
+    source: string;
+    freshness: TunStatusView["freshness"];
+    geoip_cn_mode: "exclude" | "route" | "off";
+    blocked_domains: number;
+  };
+  network: NetworkContextView;
+  tun: TunStatusView;
+  core: CoreStatusView;
+  proxy: ProxyStatusView;
+  watcher: {
+    installed: boolean;
+    running: boolean;
+    pid: number | null;
+    label: string;
+  };
+}
+
+export interface CheckItemView {
+  id: string;
+  group: string;
+  label: string;
+  status: "ok" | "warn" | "fail" | "skip";
+  detail: string;
+}
+
+export interface DoctorReportView {
+  timestamp: string;
+  summary: {
+    ok: number;
+    warn: number;
+    fail: number;
+    skip: number;
+  };
+  checks: CheckItemView[];
+}
+
+export interface CoexistBridge {
+  getStatus(): Promise<StatusSnapshotView>;
+  runDoctor(): Promise<DoctorReportView>;
+  applyProfile(profile: string, privileged?: boolean): Promise<string>;
+  toggleProxy(enable: boolean): Promise<string>;
+  switchCoreGroup(mode: "auto" | "ipv6" | "ipv4"): Promise<string>;
+  toggleTun(start: boolean): Promise<string>;
+}
