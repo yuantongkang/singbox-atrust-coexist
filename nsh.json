@@ -3,5 +3,19 @@
   "id": "io.github.singbox.coexist",
   "version": "2.0.0",
   "build": 1,
-  "entry": "app/App.tsx"
+  "entry": "app/App.tsx",
+  "capabilities": {
+    "application": true,
+    "windows": true,
+    "process": {
+      "execute": [
+        "singbox-coexist",
+        "/usr/local/bin/singbox-coexist",
+        "/opt/homebrew/bin/singbox-coexist",
+        "/usr/bin/osascript"
+      ],
+      "env": ["COEXIST_CONFIG"],
+      "exit": true
+    }
+  }
 }

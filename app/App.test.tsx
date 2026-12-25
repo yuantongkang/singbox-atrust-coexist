@@ -86,12 +86,6 @@ test("renders 4-stack coexistence dashboard, pauses proxy, switches core, and ru
     width: 960,
     height: 700,
     modules: {
-      "fs/promises": {
-        exists: () => false,
-      },
-      os: {
-        homedir: () => "/tmp",
-      },
       process: {
         run: (bin: string, args: string[] = []) => {
           const key = `${bin} ${args.join(" ")}`;
@@ -153,8 +147,6 @@ test("displays actionable error banner when CLI fails", async () => {
     width: 960,
     height: 700,
     modules: {
-      "fs/promises": { exists: () => false },
-      os: { homedir: () => "/tmp" },
       process: {
         run: () => ({ code: 1, stdout: "", stderr: "Config file not found: coexist.yaml" }),
       },

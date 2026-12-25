@@ -1,51 +1,13 @@
-import { exists } from "fs/promises";
-import { homedir } from "os";
-import path from "path";
 import proc, { run } from "process";
 import type { CoexistBridge, DoctorReportView, StatusSnapshotView } from "./types";
 
-let cachedBinPath: string | null = null;
+const CLI_CANDIDATES = [
+  "singbox-coexist",
+  "/opt/homebrew/bin/singbox-coexist",
+  "/usr/local/bin/singbox-coexist",
+] as const;
 
-async function resolveCliBinary(): Promise<string> {
-  if (cachedBinPath) return cachedBinPath;
-  const envBin = proc.env.SINGBOX_COEXIST_BIN;
-  if (envBin && (await exists(envBin))) {
-    cachedBinPath = envBin;
-    return envBin;
-  }
-
-  let home = "";
-  try {
-    const h = homedir();
-    home = typeof h === "string" ? h : (proc.env.HOME ?? "");
-  } catch {
-    home = proc.env.HOME ?? "";
-  }
-
-  const candidates = [
-    ...(home
-      ? [
-          path.join(home, "singbox-atrust-coexist", "dist", "singbox-coexist"),
-          path.join(home, ".local", "bin", "singbox-coexist"),
-          path.join(home, ".agents", "bin", "singbox-coexist"),
-        ]
-      : []),
-    "/usr/local/bin/singbox-coexist",
-    "/opt/homebrew/bin/singbox-coexist",
-  ];
-
-  for (const candidate of candidates) {
-    try {
-      if (await exists(candidate)) {
-        cachedBinPath = candidate;
-        return candidate;
-      }
-    } catch {
-      // ignore inaccessible candidate
-    }
-  }
-  return "singbox-coexist";
-}
+let resolvedCmd: string | null = null;
 
 function shellQuote(arg: string): string {
   return `'${arg.replace(/'/g, "'\\''")}'`;
@@ -57,21 +19,38 @@ function configArgs(): string[] {
 }
 
 async function runCli(args: string[], timeoutMs = 20000): Promise<{ code: number; stdout: string; stderr: string }> {
-  const bin = await resolveCliBinary();
   const fullArgs = [...args, ...configArgs()];
-  const res = await run(bin, fullArgs, { timeoutMs });
-  return {
-    code: res.code ?? 1,
-    stdout: res.stdout ?? "",
-    stderr: res.stderr ?? "",
-  };
+  const toTry = resolvedCmd ? [resolvedCmd] : CLI_CANDIDATES;
+  let lastErr: unknown = null;
+
+  for (const cmd of toTry) {
+    try {
+      const res = await run(cmd, fullArgs, { timeoutMs });
+      resolvedCmd = cmd;
+      return {
+        code: res.code ?? 1,
+        stdout: res.stdout ?? "",
+        stderr: res.stderr ?? "",
+      };
+    } catch (err) {
+      lastErr = err;
+      const code = (err as { code?: string } | null)?.code;
+      if (code !== "ENOENT") {
+        throw err;
+      }
+    }
+  }
+
+  throw lastErr instanceof Error
+    ? lastErr
+    : new Error("未找到 singbox-coexist，请确认已将其链接到 PATH（如 ~/.local/bin/singbox-coexist）");
 }
 
 async function runPrivilegedCli(args: string[]): Promise<string> {
-  const bin = await resolveCliBinary();
-  const fullArgs = [bin, ...args, ...configArgs()];
-  const cmd = fullArgs.map(shellQuote).join(" ");
-  const script = `do shell script ${JSON.stringify(cmd)} with administrator privileges`;
+  const fullArgs = [...args, ...configArgs()].map(shellQuote).join(" ");
+  const binExpr = resolvedCmd && resolvedCmd.startsWith("/") ? shellQuote(resolvedCmd) : "singbox-coexist";
+  const shellCmd = `PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" ${binExpr} ${fullArgs}`;
+  const script = `do shell script ${JSON.stringify(shellCmd)} with administrator privileges`;
   const res = await run("/usr/bin/osascript", ["-e", script], { timeoutMs: 60000 });
   if ((res.code ?? 1) !== 0) {
     throw new Error((res.stderr || res.stdout || "管理员授权取消或执行失败").trim());
